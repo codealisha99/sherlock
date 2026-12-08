@@ -16,7 +16,7 @@ import tempfile
 import uuid
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from app.indexer import RepositoryIndexer
 from app.rag.pipeline import RAGPipeline
@@ -98,8 +98,15 @@ class TestChatE2E(unittest.TestCase):
         # inside IndexStore accesses r["file_id"], so the mock must include it.
         with patch.object(self.store, 'search_chunks') as mock_search:
             mock_search.return_value = [_make_chunk(self.repo_id)]
-            with patch.object(rag_module.OllamaClient, 'generate') as mock_gen:
-                mock_gen.return_value = 'The Calculator class is defined in src/calculator.py [S1]. It has an add method.'
+            with patch.object(
+                self.pipeline.gateway,
+                'generate',
+                return_value=MagicMock(
+                    text='The Calculator class is defined in src/calculator.py [S1]. It has an add method.',
+                    model='openrouter/test',
+                    error=None,
+                ),
+            ):
 
                 result = self.pipeline.ask(
                     repo_id=self.repo_id,
@@ -120,8 +127,15 @@ class TestChatE2E(unittest.TestCase):
 
         with patch.object(self.store, 'search_chunks') as mock_search:
             mock_search.return_value = [_make_chunk(self.repo_id)]
-            with patch.object(rag_module.OllamaClient, 'generate') as mock_gen:
-                mock_gen.return_value = 'The Calculator class is defined in src/calculator.py [S1]. It has an add method.'
+            with patch.object(
+                self.pipeline.gateway,
+                'generate',
+                return_value=MagicMock(
+                    text='The Calculator class is defined in src/calculator.py [S1]. It has an add method.',
+                    model='openrouter/test',
+                    error=None,
+                ),
+            ):
 
                 # First question
                 result1 = self.pipeline.ask(
@@ -151,7 +165,11 @@ class TestChatE2E(unittest.TestCase):
         with patch.object(self.store, 'search_chunks') as mock_search:
             mock_search.return_value = []  # No results
 
-            with patch.object(rag_module.OllamaClient, 'generate', return_value=''):
+            with patch.object(
+                self.pipeline.gateway,
+                'generate',
+                return_value=MagicMock(text='', model='openrouter/test', error=None),
+            ):
                 result = self.pipeline.ask(
                     repo_id=self.repo_id,
                     question='How does quantum physics work?',
@@ -170,8 +188,15 @@ class TestChatE2E(unittest.TestCase):
         # Patch indexer.hybrid_search directly (bypasses store.hybrid_search)
         with patch.object(self.indexer, 'hybrid_search') as mock_hybrid:
             mock_hybrid.return_value = [_make_chunk(self.repo_id)]
-            with patch.object(rag_module.OllamaClient, 'generate') as mock_gen:
-                mock_gen.return_value = 'The Calculator class is defined in src/calculator.py [S1]. It has an add method.'
+            with patch.object(
+                self.pipeline.gateway,
+                'generate',
+                return_value=MagicMock(
+                    text='The Calculator class is defined in src/calculator.py [S1]. It has an add method.',
+                    model='openrouter/test',
+                    error=None,
+                ),
+            ):
 
                 result = self.pipeline.ask(
                     repo_id=self.repo_id,

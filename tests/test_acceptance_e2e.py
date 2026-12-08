@@ -49,22 +49,30 @@ def _make_config():
 
 
 class _FakeOllamaClient:
-    """Deterministic fake Ollama client for acceptance tests."""
+    """Deterministic fake LLMGateway for acceptance tests."""
 
     def __init__(self, answer="The add function is in calculator.py [S1]."):
         self.answer = answer
         self.generate_called = False
         self.last_prompt = None
         self.last_system = None
+        self.cfg = None
 
-    def generate(self, prompt, system_prompt=None, temperature=0.2):
+    def generate(self, request):
+        from app.llm.models import GenerationResult
+
         self.generate_called = True
-        self.last_prompt = prompt
-        self.last_system = system_prompt
-        return self.answer
-
-    def check_health(self):
-        return {"available": True, "model_ready": True, "configured_model": "test"}
+        for m in request.messages:
+            if m.get("role") == "system":
+                self.last_system = m.get("content")
+            elif m.get("role") == "user":
+                self.last_prompt = m.get("content")
+        return GenerationResult(
+            request_id=request.request_id,
+            provider="openrouter",
+            model="openrouter/test",
+            text=self.answer,
+        )
 
     def close(self):
         pass
@@ -294,7 +302,7 @@ class TestAcceptance4AnswerGeneration(unittest.TestCase):
         )
         self.pipeline = RAGPipeline(
             indexer=self.indexer,
-            ollama_client=self.ollama_client,
+            gateway=self.ollama_client,
         )
 
     def tearDown(self):
@@ -320,7 +328,7 @@ class TestAcceptance4AnswerGeneration(unittest.TestCase):
         empty_client = _FakeOllamaClient(answer="")
         pipeline = RAGPipeline(
             indexer=self.indexer,
-            ollama_client=empty_client,
+            gateway=empty_client,
         )
         result = pipeline.ask(self.repo_id, "How do I add?")
         self.assertTrue(result.abstained)
@@ -331,7 +339,7 @@ class TestAcceptance4AnswerGeneration(unittest.TestCase):
         no_cite_client = _FakeOllamaClient(answer="I don't know.")
         pipeline = RAGPipeline(
             indexer=self.indexer,
-            ollama_client=no_cite_client,
+            gateway=no_cite_client,
         )
         result = pipeline.ask(self.repo_id, "How do I add?")
         self.assertTrue(result.abstained)
@@ -359,7 +367,7 @@ class TestAcceptance5GroundingCitationsAbstention(unittest.TestCase):
     def test_valid_citations(self):
         """Valid citations reference real sources."""
         ollama = _FakeOllamaClient(answer="Use Calculator.add [S1].")
-        pipeline = RAGPipeline(indexer=self.indexer, ollama_client=ollama)
+        pipeline = RAGPipeline(indexer=self.indexer, gateway=ollama)
         result = pipeline.ask(self.repo_id, "How to add?")
         self.assertFalse(result.abstained)
         self.assertEqual(len(result.citations), 1)
@@ -369,7 +377,7 @@ class TestAcceptance5GroundingCitationsAbstention(unittest.TestCase):
     def test_unknown_source_id_rejected(self):
         """Unknown source IDs are rejected."""
         ollama = _FakeOllamaClient(answer="The answer is [S99].")
-        pipeline = RAGPipeline(indexer=self.indexer, ollama_client=ollama)
+        pipeline = RAGPipeline(indexer=self.indexer, gateway=ollama)
         result = pipeline.ask(self.repo_id, "How to add?")
         self.assertTrue(result.abstained)
         self.assertIn("could not be grounded", result.abstention_reason)
@@ -377,7 +385,7 @@ class TestAcceptance5GroundingCitationsAbstention(unittest.TestCase):
     def test_no_relevant_evidence_abstains(self):
         """No relevant evidence → abstention."""
         ollama = _FakeOllamaClient(answer="Nothing found [S1].")
-        pipeline = RAGPipeline(indexer=self.indexer, ollama_client=ollama)
+        pipeline = RAGPipeline(indexer=self.indexer, gateway=ollama)
         with patch.object(self.indexer, "hybrid_search", return_value=[]):
             result = pipeline.ask(self.repo_id, "quantum entanglement in calculator")
         self.assertTrue(result.abstained)
@@ -386,7 +394,7 @@ class TestAcceptance5GroundingCitationsAbstention(unittest.TestCase):
     def test_conflicting_evidence_qualified(self):
         """Conflicting evidence is handled honestly."""
         ollama = _FakeOllamaClient(answer="The add function adds numbers [S1].")
-        pipeline = RAGPipeline(indexer=self.indexer, ollama_client=ollama)
+        pipeline = RAGPipeline(indexer=self.indexer, gateway=ollama)
         result = pipeline.ask(self.repo_id, "What does add do?")
         self.assertFalse(result.abstained)
         self.assertEqual(len(result.citations), 1)
@@ -416,7 +424,7 @@ class TestAcceptance6CLIAPIFailureHandling(unittest.TestCase):
         from types import SimpleNamespace
 
         ollama = _FakeOllamaClient(answer="Answer via CLI [S1].")
-        pipeline = RAGPipeline(indexer=self.indexer, ollama_client=ollama)
+        pipeline = RAGPipeline(indexer=self.indexer, gateway=ollama)
 
         with patch("app.main._get_indexer", return_value=self.indexer):
             with patch("app.rag.pipeline.RAGPipeline", return_value=pipeline):
@@ -457,7 +465,7 @@ class TestAcceptance6CLIAPIFailureHandling(unittest.TestCase):
         pipeline = RAGPipeline(
             indexer=self.indexer,
             embedding_client=no_embed,
-            ollama_client=_FakeOllamaClient(answer="Answer [S1]."),
+            gateway=_FakeOllamaClient(answer="Answer [S1]."),
         )
         result = pipeline.ask(self.repo_id, "How to add?")
         self.assertFalse(result.abstained)
@@ -471,7 +479,7 @@ class TestAcceptance6CLIAPIFailureHandling(unittest.TestCase):
         no_ollama.generate = raise_conn
         pipeline = RAGPipeline(
             indexer=self.indexer,
-            ollama_client=no_ollama,
+            gateway=no_ollama,
         )
         result = pipeline.ask(self.repo_id, "How to add?")
         self.assertTrue(result.abstained)
@@ -488,7 +496,7 @@ class TestAcceptance6CLIAPIFailureHandling(unittest.TestCase):
         no_ollama.generate = raise_timeout
         pipeline = RAGPipeline(
             indexer=self.indexer,
-            ollama_client=no_ollama,
+            gateway=no_ollama,
         )
         result = pipeline.ask(self.repo_id, "How to add?")
         self.assertTrue(result.abstained)
@@ -517,14 +525,14 @@ class TestAcceptance7EndToEndRegression(unittest.TestCase):
     def test_intended_retrieval_mode_runs(self):
         """The intended retrieval mode runs (hybrid by default)."""
         ollama = _FakeOllamaClient(answer="Calculator.add adds numbers [S1].")
-        pipeline = RAGPipeline(indexer=self.indexer, ollama_client=ollama)
+        pipeline = RAGPipeline(indexer=self.indexer, gateway=ollama)
         result = pipeline.ask(self.repo_id, "How does add work?", retrieval_method="hybrid")
         self.assertEqual(result.retrieval_method, "hybrid")
 
     def test_relevant_chunks_retrieved(self):
         """Relevant chunks are retrieved."""
         ollama = _FakeOllamaClient(answer="Calculator class has add method [S1].")
-        pipeline = RAGPipeline(indexer=self.indexer, ollama_client=ollama)
+        pipeline = RAGPipeline(indexer=self.indexer, gateway=ollama)
         result = pipeline.ask(self.repo_id, "Calculator add")
         self.assertGreater(result.num_chunks_retrieved, 0)
 
@@ -533,7 +541,7 @@ class TestAcceptance7EndToEndRegression(unittest.TestCase):
         ollama = _FakeOllamaClient(answer="Answer [S1].")
         pipeline = RAGPipeline(
             indexer=self.indexer,
-            ollama_client=ollama,
+            gateway=ollama,
             max_context_tokens=4000,
         )
         result = pipeline.ask(self.repo_id, "How does add work?")
@@ -543,7 +551,7 @@ class TestAcceptance7EndToEndRegression(unittest.TestCase):
     def test_configured_local_llm_invoked(self):
         """The configured local LLM is actually invoked."""
         ollama = _FakeOllamaClient(answer="LLM was called [S1].")
-        pipeline = RAGPipeline(indexer=self.indexer, ollama_client=ollama)
+        pipeline = RAGPipeline(indexer=self.indexer, gateway=ollama)
         result = pipeline.ask(self.repo_id, "add")
         self.assertTrue(ollama.generate_called)
         self.assertIsNotNone(ollama.last_prompt)
@@ -552,7 +560,7 @@ class TestAcceptance7EndToEndRegression(unittest.TestCase):
     def test_answer_contains_verifiable_citations(self):
         """The answer contains correct, verifiable citations."""
         ollama = _FakeOllamaClient(answer="The add method is in Calculator [S1].")
-        pipeline = RAGPipeline(indexer=self.indexer, ollama_client=ollama)
+        pipeline = RAGPipeline(indexer=self.indexer, gateway=ollama)
         result = pipeline.ask(self.repo_id, "Where is add?")
         self.assertFalse(result.abstained)
         self.assertEqual(len(result.citations), 1)
@@ -562,7 +570,7 @@ class TestAcceptance7EndToEndRegression(unittest.TestCase):
     def test_unanswerable_question_produces_abstention(self):
         """An unanswerable question produces appropriate abstention."""
         ollama = _FakeOllamaClient(answer="I don't know [S99].")
-        pipeline = RAGPipeline(indexer=self.indexer, ollama_client=ollama)
+        pipeline = RAGPipeline(indexer=self.indexer, gateway=ollama)
         result = pipeline.ask(self.repo_id, "quantum physics in this calculator?")
         self.assertTrue(result.abstained)
 

@@ -24,20 +24,23 @@ class _FakeAsyncGen:
             yield item
 
 
-class _FakeOllamaClient:
-    """Deterministic fake Ollama client with streaming support."""
+class _FakeGateway:
+    """Deterministic fake LLMGateway with streaming support."""
 
     def __init__(self, chunks=None):
         self.chunks = chunks or ["Hello", " world", "!"]
         self.generate_stream_called = False
         self.generate_stream_kwargs = None
+        self.cfg = None
 
-    async def generate_stream(self, prompt=None, system_prompt=None, temperature=0.2):
+    async def generate_stream(self, request):
         self.generate_stream_called = True
+        user_msg = next((m["content"] for m in request.messages if m.get("role") == "user"), "")
+        sys_msg = next((m["content"] for m in request.messages if m.get("role") == "system"), "")
         self.generate_stream_kwargs = {
-            "prompt": prompt,
-            "system_prompt": system_prompt,
-            "temperature": temperature,
+            "prompt": user_msg,
+            "system_prompt": sys_msg,
+            "temperature": request.temperature,
         }
         for chunk in self.chunks:
             yield chunk
@@ -136,12 +139,12 @@ class TestRAGStreaming(unittest.TestCase):
                 ),
             ]
         )
-        self.ollama_client = _FakeOllamaClient(
+        self.gateway = _FakeGateway(
             chunks=["The ", "add ", "function ", "is ", "in ", "calculator.py ", "[S1]."]
         )
         self.pipeline = RAGPipeline(
             indexer=self.indexer,
-            ollama_client=self.ollama_client,
+            gateway=self.gateway,
         )
 
     def _run_stream(self):
@@ -254,11 +257,11 @@ class TestRAGStreaming(unittest.TestCase):
         self.assertIn("not found", error_events[0].get("message", "").lower())
 
     def test_ollama_client_stream_called(self):
-        """Pipeline calls the Ollama client's generate_stream method."""
+        """Pipeline calls the gateway's generate_stream method."""
         self._run_stream()
-        self.assertTrue(self.ollama_client.generate_stream_called)
-        self.assertIsNotNone(self.ollama_client.generate_stream_kwargs)
-        self.assertIn("How do I add?", self.ollama_client.generate_stream_kwargs["prompt"])
+        self.assertTrue(self.gateway.generate_stream_called)
+        self.assertIsNotNone(self.gateway.generate_stream_kwargs)
+        self.assertIn("How do I add?", self.gateway.generate_stream_kwargs["prompt"])
 
 
 class TestRAGStreamingNoResults(unittest.TestCase):
@@ -266,10 +269,10 @@ class TestRAGStreamingNoResults(unittest.TestCase):
 
     def setUp(self):
         self.indexer = _FakeIndexer(results=[], repo_id="repo-empty")
-        self.ollama_client = _FakeOllamaClient(chunks=["unused"])
+        self.gateway = _FakeGateway(chunks=["unused"])
         self.pipeline = RAGPipeline(
             indexer=self.indexer,
-            ollama_client=self.ollama_client,
+            gateway=self.gateway,
         )
 
     def test_no_results_done_with_abstention(self):
@@ -309,17 +312,19 @@ class TestRAGStreamingOllamaError(unittest.TestCase):
         )
 
     def test_ollama_error_yields_error_event(self):
-        """Ollama error yields error event, doesn't hang."""
+        """Gateway error yields error event, doesn't hang."""
 
-        class _ErrorOllamaClient:
-            async def generate_stream(self, prompt=None, system_prompt=None, temperature=0.2):
-                if False:  # pragma: no cover - makes this an async generator function
+        class _ErrorGateway:
+            cfg = None
+
+            async def generate_stream(self, request):
+                if False:  # pragma: no cover
                     yield
-                raise ConnectionError("Ollama unreachable")
+                raise ConnectionError("OpenRouter unreachable")
 
         pipeline = RAGPipeline(
             indexer=self.indexer,
-            ollama_client=_ErrorOllamaClient(),
+            gateway=_ErrorGateway(),
         )
 
         events = []
@@ -336,7 +341,7 @@ class TestRAGStreamingOllamaError(unittest.TestCase):
         asyncio.run(_collect())
         error_events = [e for e in events if e.get("type") == "error"]
         self.assertEqual(len(error_events), 1)
-        self.assertIn("Ollama unreachable", error_events[0].get("message", ""))
+        self.assertIn("OpenRouter unreachable", error_events[0].get("message", ""))
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 from app.indexer import RepositoryIndexer
 from app.llm.embedding_client import EmbeddingClient
-from app.llm.ollama_client import OllamaClient
+from app.llm.models import GenerationRequest, GenerationResult
 from app.rag.pipeline import RAGPipeline, RAGResult
 
 
@@ -62,23 +62,29 @@ class _FakeEmbeddingClient:
         pass
 
 
-class _FakeOllamaClient:
-    """Deterministic fake Ollama client for tests."""
+class _FakeGateway:
+    """Deterministic fake LLMGateway for tests."""
 
     def __init__(self, answer: str = "The answer is based on [S1]."):
         self.answer = answer
         self.generate_called = False
         self.last_prompt = None
         self.last_system = None
+        self.cfg = None
 
-    def generate(self, prompt, system_prompt=None, temperature=0.2):
+    def generate(self, request: GenerationRequest) -> GenerationResult:
         self.generate_called = True
-        self.last_prompt = prompt
-        self.last_system = system_prompt
-        return self.answer
-
-    def check_health(self):
-        return {"available": True, "model_ready": True, "configured_model": "test"}
+        for m in request.messages:
+            if m.get("role") == "system":
+                self.last_system = m.get("content")
+            elif m.get("role") == "user":
+                self.last_prompt = m.get("content")
+        return GenerationResult(
+            request_id=request.request_id,
+            provider="openrouter",
+            model="openrouter/test",
+            text=self.answer,
+        )
 
     def close(self):
         pass
@@ -149,11 +155,11 @@ class TestRAGPipeline(unittest.TestCase):
             ]
         )
         self.embed_client = _FakeEmbeddingClient()
-        self.ollama_client = _FakeOllamaClient(answer="To add numbers, use the add function [S1].")
+        self.gateway = _FakeGateway(answer="To add numbers, use the add function [S1].")
         self.pipeline = RAGPipeline(
             indexer=self.indexer,
             embedding_client=self.embed_client,
-            ollama_client=self.ollama_client,
+            gateway=self.gateway,
         )
 
     def test_grounded_answer_with_citation(self):
@@ -211,34 +217,34 @@ class TestRAGPipeline(unittest.TestCase):
         pipeline = RAGPipeline(
             indexer=self.indexer,
             embedding_client=no_embed,
-            ollama_client=self.ollama_client,
+            gateway=self.gateway,
         )
         result = pipeline.ask("repo-test", "How do I add?")
         self.assertFalse(result.abstained)
         self.assertEqual(len(result.citations), 1)
 
     def test_unavailable_llm_abstains(self):
-        """Unavailable Ollama → clear error, abstention."""
-        no_ollama = _FakeOllamaClient(answer="x")
-        no_ollama.generate = lambda *a, **k: (_ for _ in ()).throw(
-            ConnectionError("Ollama unreachable")
+        """Unavailable OpenRouter → clear error, abstention."""
+        no_llm = _FakeGateway(answer="x")
+        no_llm.generate = lambda *a, **k: (_ for _ in ()).throw(
+            ConnectionError("OpenRouter unreachable")
         )
         pipeline = RAGPipeline(
             indexer=self.indexer,
             embedding_client=self.embed_client,
-            ollama_client=no_ollama,
+            gateway=no_llm,
         )
         result = pipeline.ask("repo-test", "How do I add?")
         self.assertTrue(result.abstained)
-        self.assertIn("Ollama unreachable", result.generation_error or "")
+        self.assertIn("OpenRouter unreachable", result.generation_error or "")
 
     def test_empty_llm_response_abstains(self):
         """Empty LLM response → abstention."""
-        empty_client = _FakeOllamaClient(answer="")
+        empty_client = _FakeGateway(answer="")
         pipeline = RAGPipeline(
             indexer=self.indexer,
             embedding_client=self.embed_client,
-            ollama_client=empty_client,
+            gateway=empty_client,
         )
         result = pipeline.ask("repo-test", "How do I add?")
         self.assertTrue(result.abstained)
@@ -247,11 +253,11 @@ class TestRAGPipeline(unittest.TestCase):
     def test_invalid_citation_rejected(self):
         """Citation referencing non-existent source ID is rejected."""
         # Model cites [S99] which doesn't exist in evidence
-        bad_client = _FakeOllamaClient(answer="The answer is [S99].")
+        bad_client = _FakeGateway(answer="The answer is [S99].")
         pipeline = RAGPipeline(
             indexer=self.indexer,
             embedding_client=self.embed_client,
-            ollama_client=bad_client,
+            gateway=bad_client,
         )
         result = pipeline.ask("repo-test", "How do I add?")
         self.assertTrue(result.abstained)
@@ -276,7 +282,7 @@ class TestRAGPipeline(unittest.TestCase):
         pipeline = RAGPipeline(
             indexer=other_indexer,
             embedding_client=self.embed_client,
-            ollama_client=self.ollama_client,
+            gateway=self.gateway,
         )
         result = pipeline.ask("other-repo", "secret")
         self.assertFalse(result.abstained)
@@ -289,7 +295,7 @@ class TestRAGPipeline(unittest.TestCase):
         pipeline = RAGPipeline(
             indexer=self.indexer,
             embedding_client=self.embed_client,
-            ollama_client=self.ollama_client,
+            gateway=self.gateway,
             max_context_tokens=10,  # Very small - might fit only 1 chunk
         )
         result = pipeline.ask("repo-test", "add")
@@ -300,14 +306,14 @@ class TestRAGPipeline(unittest.TestCase):
         self.pipeline.ask("repo-test", "How do I add?")
         self.assertTrue(self.embed_client.embed_text_called)
 
-    def test_pipeline_uses_ollama_client(self):
-        """Pipeline calls Ollama client for generation."""
+    def test_pipeline_uses_gateway(self):
+        """Pipeline calls LLMGateway for generation."""
         self.pipeline.ask("repo-test", "How do I add?")
-        self.assertTrue(self.ollama_client.generate_called)
-        self.assertIsNotNone(self.ollama_client.last_prompt)
-        self.assertIn("add", self.ollama_client.last_prompt)
-        self.assertIsNotNone(self.ollama_client.last_system)
-        self.assertIn("evidence", self.ollama_client.last_system.lower())
+        self.assertTrue(self.gateway.generate_called)
+        self.assertIsNotNone(self.gateway.last_prompt)
+        self.assertIn("add", self.gateway.last_prompt)
+        self.assertIsNotNone(self.gateway.last_system)
+        self.assertIn("evidence", self.gateway.last_system.lower())
 
 
 if __name__ == "__main__":

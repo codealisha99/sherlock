@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from app.indexer import RepositoryIndexer
 from app.llm.embedding_client import EmbeddingClient
-from app.llm.ollama_client import OllamaClient
+from app.llm.gateway import LLMGateway
 from app.rag.langsmith_metrics import (
     LatencyMetrics,
     compute_request_metrics,
@@ -50,7 +50,7 @@ class LangSMEvaluationRunner:
     def __init__(
         self,
         indexer: Optional[RepositoryIndexer] = None,
-        ollama_client: Optional[OllamaClient] = None,
+        gateway: Optional[LLMGateway] = None,
         embedding_client: Optional[EmbeddingClient] = None,
         use_langsmith: Optional[bool] = None,
     ):
@@ -61,13 +61,13 @@ class LangSMEvaluationRunner:
         # Use isolated temp database for evaluation (never pollute default DB)
         eval_cfg = SherlockConfig(index_db_path=Path(tempfile.mkdtemp(prefix="sherlock_langsmith_eval_db_")) / "index" / "sherlock.db")
         self.indexer = indexer or RepositoryIndexer(cfg=eval_cfg)
-        self.ollama_client = ollama_client or OllamaClient()
+        self.gateway = gateway or LLMGateway(eval_cfg)
         self.embedding_client = embedding_client or EmbeddingClient()
 
         self.tracer = RAGTracer(self.config) if self.use_langsmith else None
         self.pipeline = RAGPipeline(
             indexer=self.indexer,
-            ollama_client=self.ollama_client,
+            gateway=self.gateway,
             embedding_client=self.embedding_client,
             tracer=self.tracer,
         )
@@ -145,7 +145,7 @@ class LangSMEvaluationRunner:
             "generation_error": result.generation_error,
             "metrics": metrics.to_dict(),
             "total_latency_ms": round(total_ms, 2),
-            "llm_used": self.ollama_client is not None and not result.abstained,
+            "llm_used": self.gateway.is_provider_available("openrouter") and not result.abstained,
         }
 
         self.results.append(example_result)

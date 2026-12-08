@@ -80,23 +80,23 @@ async function checkOllamaHealth() {
     clearTimeout(timeoutId);
     if (!res.ok) throw new Error("Health check failed");
     const data = await res.json();
-    const ollama = data.ollama;
+    const llm = data.llm || data.ollama;
 
-    if (ollama && ollama.available) {
+    if (llm && llm.available) {
       ollamaStatusBadge.className = "status-pill status-connected";
-      ollamaStatusText.textContent = `Ollama: ${ollama.configured_model}`;
+      ollamaStatusText.textContent = `OpenRouter: ${llm.model || "Connected"}`;
     } else {
       ollamaStatusBadge.className = "status-pill status-offline";
-      ollamaStatusText.textContent = "Ollama: Offline (Static Mode Active)";
+      ollamaStatusText.textContent = "OpenRouter: Offline (Static Mode Active)";
     }
   } catch (err) {
     clearTimeout(timeoutId);
     if (err.name === "AbortError") {
       ollamaStatusBadge.className = "status-pill status-offline";
-      ollamaStatusText.textContent = "Ollama: Health check timed out";
+      ollamaStatusText.textContent = "OpenRouter: Health check timed out";
     } else {
       ollamaStatusBadge.className = "status-pill status-offline";
-      ollamaStatusText.textContent = "Ollama: Offline (Static Mode Active)";
+      ollamaStatusText.textContent = "OpenRouter: Offline (Static Mode Active)";
     }
   }
 }

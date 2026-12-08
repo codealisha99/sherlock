@@ -1,8 +1,13 @@
-"""Tests for OllamaClient parsing, validation, and JSON repair."""
+"""Tests for structured JSON parsing/repair in BaseAgent and OpenRouterProvider."""
 
+import json
+import re
 import unittest
 from pydantic import BaseModel, Field
-from app.llm.ollama_client import OllamaClient
+
+from app.agents.repository_mapper import RepositoryMapperAgent
+from app.llm.models import GenerationRequest, GenerationResult
+from app.llm.providers.openrouter_provider import OpenRouterProvider
 
 
 class DummyModel(BaseModel):
@@ -11,40 +16,50 @@ class DummyModel(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
 
-class TestOllamaClient(unittest.TestCase):
-    def setUp(self):
-        self.client = OllamaClient()
+class _FakeGateway:
+    def __init__(self, text: str):
+        self._text = text
 
-    def test_clean_and_parse_clean_json(self):
-        raw = '{"name": "test", "count": 42, "tags": ["a", "b"]}'
-        data = self.client._clean_and_parse_json(raw)
-        self.assertEqual(data["name"], "test")
-        self.assertEqual(data["count"], 42)
+    def generate(self, request: GenerationRequest) -> GenerationResult:
+        return GenerationResult(
+            request_id=request.request_id,
+            provider="openrouter",
+            model="test/model",
+            text=self._text,
+        )
 
-    def test_clean_and_parse_fenced_markdown(self):
+
+class TestStructuredParsingAndProvider(unittest.TestCase):
+    def test_gateway_structured_clean_json(self):
+        agent = RepositoryMapperAgent(gateway=_FakeGateway('{"name": "test", "count": 42, "tags": ["a", "b"]}'))
+        model = agent._query_gateway_structured("prompt", DummyModel)
+        self.assertEqual(model.name, "test")
+        self.assertEqual(model.count, 42)
+
+    def test_gateway_structured_fenced_markdown(self):
         raw = '```json\n{"name": "fenced", "count": 10, "tags": []}\n```'
-        data = self.client._clean_and_parse_json(raw)
-        self.assertEqual(data["name"], "fenced")
-        self.assertEqual(data["count"], 10)
+        agent = RepositoryMapperAgent(gateway=_FakeGateway(raw))
+        model = agent._query_gateway_structured("prompt", DummyModel)
+        self.assertEqual(model.name, "fenced")
+        self.assertEqual(model.count, 10)
 
-    def test_clean_and_parse_with_surrounding_text(self):
-        raw = 'Here is the JSON response you requested:\n\n{"name": "surrounded", "count": 7, "tags": ["ok"]}\n\nHope this helps!'
-        data = self.client._clean_and_parse_json(raw)
-        self.assertEqual(data["name"], "surrounded")
-        self.assertEqual(data["count"], 7)
+    def test_gateway_structured_with_surrounding_text(self):
+        raw = 'Here is the JSON:\n\n{"name": "surrounded", "count": 7, "tags": ["ok"]}\n\nDone!'
+        agent = RepositoryMapperAgent(gateway=_FakeGateway(raw))
+        model = agent._query_gateway_structured("prompt", DummyModel)
+        self.assertEqual(model.name, "surrounded")
+        self.assertEqual(model.count, 7)
 
-    def test_clean_and_parse_trailing_commas(self):
+    def test_gateway_structured_trailing_commas(self):
         raw = '{"name": "trailing", "count": 3, "tags": ["item",],}'
-        data = self.client._clean_and_parse_json(raw)
-        self.assertEqual(data["name"], "trailing")
-        self.assertEqual(data["count"], 3)
+        agent = RepositoryMapperAgent(gateway=_FakeGateway(raw))
+        model = agent._query_gateway_structured("prompt", DummyModel)
+        self.assertEqual(model.name, "trailing")
+        self.assertEqual(model.count, 3)
 
-    def test_pydantic_validation(self):
-        raw = '{"name": "validated", "count": 99, "tags": ["x"]}'
-        data = self.client._clean_and_parse_json(raw)
-        model = DummyModel.model_validate(data)
-        self.assertEqual(model.name, "validated")
-        self.assertEqual(model.count, 99)
+    def test_openrouter_provider_requires_key(self):
+        with self.assertRaises(ValueError):
+            OpenRouterProvider(api_key="", model="openai/gpt-4o-mini")
 
 
 if __name__ == "__main__":

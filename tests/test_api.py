@@ -71,12 +71,13 @@ class TestAPIHandler(unittest.TestCase):
         SherlockRequestHandler.enable_ai = True
 
     def test_health_endpoint_ollama_online(self):
-        """Health endpoint returns 200 with ollama status."""
+        """Health endpoint returns 200 with OpenRouter llm status."""
         status, _, body = simulate_http_request("GET", "/api/health")
         self.assertEqual(status, 200)
         data = json.loads(body.decode("utf-8"))
         self.assertEqual(data["status"], "ok")
-        self.assertIn("ollama", data)
+        self.assertIn("llm", data)
+        self.assertEqual(data["provider"], "openrouter")
 
     def test_frontend_static_index(self):
         """Frontend SPA is served at root."""
@@ -166,13 +167,13 @@ class TestAPIHandlerNoAI(unittest.TestCase):
                     p.unlink(missing_ok=True)
 
     def test_health_endpoint_ollama_offline(self):
-        """Health endpoint returns ollama.available=False when AI disabled."""
+        """Health endpoint returns llm.available=False when AI disabled."""
         status, _, body = simulate_http_request("GET", "/api/health")
         self.assertEqual(status, 200)
         data = json.loads(body.decode("utf-8"))
         self.assertEqual(data["status"], "ok")
-        self.assertIn("ollama", data)
-        self.assertFalse(data["ollama"]["available"])
+        self.assertIn("llm", data)
+        self.assertFalse(data["llm"]["available"])
 
     def test_analyze_requires_ai_403(self):
         """Analyze endpoint returns 403 when AI is disabled."""
@@ -268,14 +269,13 @@ class TestFrontendContract(unittest.TestCase):
         SherlockRequestHandler.enable_ai = False
 
     def test_health_response_has_ollama_available_field(self):
-        """Health response includes ollama.available for frontend status display."""
+        """Health response includes llm.available for frontend status display."""
         status, _, body = simulate_http_request("GET", "/api/health")
         self.assertEqual(status, 200)
         data = json.loads(body.decode("utf-8"))
-        self.assertIn("ollama", data)
-        self.assertIn("available", data["ollama"])
-        # Frontend checks ollama.available to determine connected vs offline
-        self.assertIsInstance(data["ollama"]["available"], bool)
+        self.assertIn("llm", data)
+        self.assertIn("available", data["llm"])
+        self.assertIsInstance(data["llm"]["available"], bool)
 
     def test_index_response_has_project_name_for_frontend_tracking(self):
         """Index response includes project_name for frontend repo tracking."""

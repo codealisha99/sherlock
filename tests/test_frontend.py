@@ -43,16 +43,16 @@ class TestFrontendSourcePatterns(unittest.TestCase):
                       "Must distinguish timeout errors from connection errors")
 
     def test_ollama_status_transitions_offline(self):
-        """Ollama status transitions from 'Checking...' to offline on failure."""
+        """LLM status transitions from 'Checking...' to offline on failure."""
         # Initial HTML has "Checking..."
         self.assertIn('id="ollama-status-text"', self.index_html)
-        self.assertIn("Checking Ollama...", self.index_html,
+        self.assertIn("Checking OpenRouter...", self.index_html,
                       "Initial status should be 'Checking...'")
 
         # JS transitions to offline on error
         self.assertIn("status-offline", self.app_js,
                       "Must set status-offline class on error")
-        self.assertIn("Ollama: Offline", self.app_js,
+        self.assertIn("OpenRouter: Offline", self.app_js,
                       "Must show offline text on error")
 
     def test_index_workspace_button_exists(self):
