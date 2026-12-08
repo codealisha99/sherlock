@@ -1,6 +1,5 @@
-"""LLM provider implementations package."""
+"""LLM providers for Sherlock (OpenRouter only)."""
 
-from app.llm.providers.groq_provider import GroqProvider, GroqRateLimitError
-from app.llm.providers.ollama_provider import OllamaProvider
+from app.llm.providers.openrouter_provider import OpenRouterProvider, OpenRouterRateLimitError
 
-__all__ = ["GroqProvider", "GroqRateLimitError", "OllamaProvider"]
+__all__ = ["OpenRouterProvider", "OpenRouterRateLimitError"]

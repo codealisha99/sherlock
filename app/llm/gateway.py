@@ -1,28 +1,15 @@
 """LLM Gateway for Sherlock.
 
-Routes inference calls through provider adapters (GroqCloud, local Ollama)
-while enforcing application-level budgets, tracking usage, normalizing
-errors, and preserving streaming semantics.
-
-Usage example:
-
-    from app.llm.gateway import LLMGateway
-    from app.llm.models import GenerationRequest
-
-    gateway = LLMGateway(config)
-    result = gateway.generate(
-        GenerationRequest(
-            messages=[{"role": "user", "content": "Explain this code"}],
-            inference_operation="rag_answer",
-            repo_id="repo-123",
-        )
-    )
+Routes all inference calls through OpenRouter while enforcing authoritative
+application-level budgets, tracking usage, normalizing errors, and preserving
+streaming semantics.
 """
 
 from __future__ import annotations
 
-import hashlib
+import json
 import logging
+import threading
 import time
 from typing import Any, AsyncGenerator, Dict, Optional
 
@@ -32,9 +19,10 @@ from app.llm.models import (
     LLMProvider,
     TokenUsage,
 )
-from app.llm.ollama_client import OllamaClient
-from app.llm.providers.groq_provider import GroqProvider, GroqRateLimitError
-from app.llm.providers.ollama_provider import OllamaProvider
+from app.llm.providers.openrouter_provider import (
+    OpenRouterProvider,
+    OpenRouterRateLimitError,
+)
 from app.llm.quota_manager import QuotaManager
 from app.llm.usage_tracker import UsageTracker
 from config import config, SherlockConfig
@@ -60,17 +48,13 @@ class GatewayError(Exception):
 
 
 class LLMGateway:
-    """Central inference gateway for Sherlock.
+    """Central inference gateway for Sherlock (OpenRouter only)."""
 
-    Responsibilities:
-      - Provider selection (Groq or Ollama) based on configuration.
-      - Quota enforcement before any inference call.
-      - Usage tracking and telemetry.
-      - Error normalization (no API keys leaked).
-      - Streaming with accurate TTFT measurement.
-    """
-
-    def __init__(self, sherlock_cfg: Optional[SherlockConfig] = None):
+    def __init__(
+        self,
+        sherlock_cfg: Optional[SherlockConfig] = None,
+        provider: Optional[LLMProvider] = None,
+    ):
         self.cfg = sherlock_cfg or config
         self._quota = QuotaManager(
             db_path=self.cfg.llm_quota_db_path,
@@ -79,42 +63,36 @@ class LLMGateway:
             per_minute_request_limit=int(self.cfg.llm_per_minute_request_limit),
             per_minute_token_limit=int(self.cfg.llm_per_minute_token_limit),
             max_concurrent_requests=int(self.cfg.llm_max_concurrent_requests),
+            monthly_spend_limit_usd=self.cfg.llm_max_monthly_spend_usd,
+            per_request_spend_limit_usd=self.cfg.llm_max_request_spend_usd,
+            per_analysis_spend_limit_usd=self.cfg.llm_max_analysis_spend_usd,
         )
         self._tracker = UsageTracker(self._quota)
         self._providers: Dict[str, LLMProvider] = {}
         self._default_provider: Optional[str] = None
-        self._initialize_providers()
-        self._lock = __import__("threading").Lock()
+        self._lock = threading.Lock()
+        self._initialize_providers(provider)
 
-    # ------------------------------------------------------------------ #
-    # Provider initialization
-    # ------------------------------------------------------------------ #
-    def _initialize_providers(self) -> None:
-        provider_name = self.cfg.llm_provider.lower()
+    def _initialize_providers(self, injected_provider: Optional[LLMProvider] = None) -> None:
+        if injected_provider is not None:
+            self._providers[injected_provider.name] = injected_provider
+            self._default_provider = injected_provider.name
+            return
 
-        # Ollama adapter (always available, wraps existing OllamaClient).
-        ollama_client = OllamaClient(self.cfg)
-        self._providers["ollama"] = OllamaProvider(ollama_client)
-
-        # Groq provider (only if API key is configured).
-        groq_key = self.cfg.llm_groq_api_key
-        if groq_key:
-            self._providers["groq"] = GroqProvider(
-                api_key=groq_key,
-                model=self.cfg.llm_groq_model,
-                timeout_seconds=int(self.cfg.llm_groq_timeout_seconds),
-                max_retries=0,
+        api_key = (self.cfg.openrouter_api_key or "").strip()
+        if api_key:
+            self._providers["openrouter"] = OpenRouterProvider(
+                api_key=api_key,
+                model=self.cfg.openrouter_model,
+                base_url=self.cfg.openrouter_base_url,
+                timeout_seconds=int(self.cfg.openrouter_timeout_seconds),
+                max_retries=int(self.cfg.openrouter_max_retries),
+                site_url=self.cfg.openrouter_site_url,
+                app_name=self.cfg.openrouter_app_name,
             )
-
-        # Determine default provider.
-        if provider_name == "groq" and "groq" in self._providers:
-            self._default_provider = "groq"
-        elif provider_name == "ollama":
-            self._default_provider = "ollama"
-        elif "groq" in self._providers:
-            self._default_provider = "groq"
+            self._default_provider = "openrouter"
         else:
-            self._default_provider = "ollama"
+            self._default_provider = None
 
         logger.info(
             "LLM Gateway initialized. default_provider=%s, providers=%s",
@@ -123,48 +101,46 @@ class LLMGateway:
         )
 
     def _get_provider(self, name: Optional[str] = None) -> LLMProvider:
-        name = name or self._default_provider or "ollama"
-        if name not in self._providers:
+        target = name or self._default_provider or "openrouter"
+        if target not in self._providers:
             raise GatewayError(
-                f"Provider '{name}' is not configured. Available: {list(self._providers.keys())}",
+                "OpenRouter API key is not configured. Set OPENROUTER_API_KEY to enable LLM features.",
                 error_category="provider",
-                status_code=400,
+                status_code=503,
             )
-        return self._providers[name]
+        return self._providers[target]
 
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
     def generate(self, request: GenerationRequest) -> GenerationResult:
-        """Non-streaming generation with quota enforcement.
-
-        Checks budget before calling the provider. Reserves max_output_tokens
-        (plus estimated input) and reconciles actual usage afterward.
-        """
-        provider = self._get_provider(request.model and self._provider_for_model(request.model))
+        """Non-streaming generation with authoritative quota & spend enforcement."""
+        try:
+            provider = self._get_provider()
+        except GatewayError as exc:
+            return GenerationResult(
+                request_id=request.request_id,
+                provider="openrouter",
+                model=request.model or self.cfg.openrouter_model,
+                text="",
+                error=exc.message,
+                error_category=exc.error_category,
+            )
         return self._generate_with_quota(provider, request, stream=False)
 
     async def generate_stream(
         self, request: GenerationRequest
     ) -> AsyncGenerator[str, None]:
-        """Streaming generation with quota enforcement.
+        """Streaming generation with quota enforcement and consistent iterable contract."""
+        try:
+            provider = self._get_provider()
+        except GatewayError as exc:
+            yield f"__error__:{json.dumps({'message': exc.message, 'error_category': exc.error_category})}__\n"
+            return
 
-        Yields text chunks as they arrive. TTFT is measured against the first
-        non-empty generated chunk, not the first SSE status event.
-        """
-        provider = self._get_provider(request.model and self._provider_for_model(request.model))
         agen = self._generate_with_quota(provider, request, stream=True)
         async for chunk in agen:
             yield chunk
-
-    def _provider_for_model(self, model: Optional[str]) -> Optional[str]:
-        """If a specific model is requested, pick a provider that supports it."""
-        if not model:
-            return None
-        # Groq models typically contain '/', Ollama models use ':tag'.
-        if "/" in model:
-            return "groq" if "groq" in self._providers else None
-        return "ollama" if "ollama" in self._providers else None
 
     # ------------------------------------------------------------------ #
     # Core generation with quota
@@ -175,23 +151,23 @@ class LLMGateway:
         request: GenerationRequest,
         stream: bool,
     ) -> Any:
-        # Estimate input tokens for admission.
         estimated_input = provider.estimate_tokens(request.to_prompt())
         max_output = request.max_output_tokens or int(self.cfg.llm_max_output_tokens)
 
-        # Check and reserve budget BEFORE calling the provider.
         decision = self._quota.check_and_reserve(
             request_id=request.request_id,
             estimated_input_tokens=estimated_input,
             max_output_tokens=max_output,
             operation=request.inference_operation,
+            estimated_cost_usd=request.estimated_cost_usd,
+            analysis_id=request.analysis_id,
         )
         if not decision.allowed:
             if stream:
                 return self._budget_exceeded_stream(request, decision)
             return self._budget_exceeded_result(request, decision)
 
-        reservation_id = decision.reservation_id
+        reservation_id = decision.reservation_id or ""
         start_wall = time.time()
         t0 = time.monotonic()
 
@@ -212,15 +188,6 @@ class LLMGateway:
                 t0,
             )
             return result
-        except GatewayError:
-            self._quota.reconcile(
-                reservation_id,
-                actual_input_tokens=estimated_input,
-                actual_output_tokens=0,
-                success=False,
-                error_category="budget",
-            )
-            raise
         except Exception as exc:  # noqa: BLE001
             self._quota.reconcile(
                 reservation_id,
@@ -228,6 +195,8 @@ class LLMGateway:
                 actual_output_tokens=0,
                 success=False,
                 error_category=self._error_category(exc),
+                actual_cost_usd=None,
+                cost_status="unknown",
             )
             raise GatewayError(
                 f"Generation failed: {exc}",
@@ -235,19 +204,15 @@ class LLMGateway:
                 status_code=502,
             ) from exc
 
-    # ------------------------------------------------------------------ #
-    # Streaming with reconcile
-    # ------------------------------------------------------------------ #
     async def _budget_exceeded_stream(
         self, request: GenerationRequest, decision: Any
     ) -> AsyncGenerator[str, None]:
-        """Yield a normalized budget-exceeded error marker for streaming calls."""
         reason = getattr(decision, "reason", None) or "budget_exceeded"
         message = (
             f"Sherlock's inference budget has been reached ({reason}). "
             "Please try again later or reduce context size."
         )
-        yield f"__error__:{self._json_dumps({'message': message, 'error_category': 'budget'})}__\n"
+        yield f"__error__:{json.dumps({'message': message, 'error_category': 'budget'})}__\n"
 
     async def _stream_with_reconcile(
         self,
@@ -258,34 +223,49 @@ class LLMGateway:
         max_output: int,
         start_wall: float,
         t0: float,
-    ):
-        """Async generator that streams chunks and reconciles at the end."""
+    ) -> AsyncGenerator[str, None]:
         accumulated = ""
         ttft_ms: Optional[float] = None
         error_category: Optional[str] = None
         error_message: Optional[str] = None
         success = True
+        provider_input: Optional[int] = None
+        provider_output: Optional[int] = None
+        confirmed_cost_usd: Optional[float] = None
+        cost_status = "unknown"
+        reconciled = False
 
         try:
             async for chunk in provider.generate_stream(request):
-                # Gateway-internal timing metadata (not sent to frontend as-is;
-                # the gateway consumer extracts it). We prefix with a marker.
                 if chunk.startswith("__ttft__:"):
-                    ttft_ms = float(chunk.split(":", 1)[1].split("__", 1)[0])
+                    raw_ttft = chunk[len("__ttft__:") :].strip().removesuffix("__")
+                    ttft_ms = float(raw_ttft)
+                    continue
+                if chunk.startswith("__usage__:"):
+                    raw_usage = chunk[len("__usage__:") :].strip().removesuffix("__")
+                    usage_payload = json.loads(raw_usage)
+                    provider_input = usage_payload.get("provider_input")
+                    provider_output = usage_payload.get("provider_output")
+                    confirmed_cost_usd = usage_payload.get("confirmed_cost_usd")
+                    cost_status = usage_payload.get("cost_status", "unknown")
                     continue
                 if chunk.startswith("__error__:"):
-                    import json
-
-                    payload = json.loads(chunk[len("__error__:") : -2])
+                    raw_err = chunk[len("__error__:") :].strip().removesuffix("__")
+                    payload = json.loads(raw_err)
                     error_message = payload.get("message", "Stream error")
                     error_category = payload.get("error_category", "provider")
                     success = False
+                    yield chunk
                     break
                 accumulated += chunk
                 yield chunk
 
             total_ms = (time.monotonic() - t0) * 1000
-            actual_output = provider.estimate_tokens(accumulated)
+            actual_output = (
+                provider_output
+                if provider_output is not None
+                else provider.estimate_tokens(accumulated)
+            )
 
             result = GenerationResult(
                 request_id=request.request_id,
@@ -294,7 +274,11 @@ class LLMGateway:
                 text=accumulated,
                 usage=TokenUsage(
                     estimated_input=estimated_input,
-                    estimated_output=actual_output,
+                    estimated_output=provider.estimate_tokens(accumulated),
+                    provider_input=provider_input,
+                    provider_output=provider_output,
+                    confirmed_cost_usd=confirmed_cost_usd,
+                    cost_status=cost_status,
                 ),
                 timing={"ttft_ms": ttft_ms, "total_latency_ms": total_ms},
                 finish_reason="stop" if success else None,
@@ -309,48 +293,55 @@ class LLMGateway:
                 estimated_input,
                 max_output,
                 result,
-                start_wall=start_wall,
-                t0=t0,
+                start_wall,
+                t0,
                 streamed=True,
             )
-
+            reconciled = True
         except Exception as exc:  # noqa: BLE001
             error_category = self._error_category(exc)
-            success = False
             total_ms = (time.monotonic() - t0) * 1000
-            yield f"__error__:{self._json_dumps({'message': str(exc), 'error_category': error_category})}__\n"
-
+            yield f"__error__:{json.dumps({'message': str(exc), 'error_category': error_category})}__\n"
             result = GenerationResult(
                 request_id=request.request_id,
                 provider=provider.name,
                 model=request.model or getattr(provider, "model", ""),
                 text=accumulated,
-                usage=TokenUsage(estimated_input=estimated_input, estimated_output=0),
+                usage=TokenUsage(
+                    estimated_input=estimated_input,
+                    estimated_output=provider.estimate_tokens(accumulated),
+                    cost_status="unknown",
+                ),
                 timing={"ttft_ms": ttft_ms, "total_latency_ms": total_ms},
                 error=str(exc),
                 error_category=error_category,
             )
-            self._quota.reconcile(
+            self._reconcile_and_record(
+                provider,
+                request,
                 reservation_id,
-                actual_input_tokens=estimated_input,
-                actual_output_tokens=0,
-                success=False,
-                error_category=error_category,
+                estimated_input,
+                max_output,
+                result,
+                start_wall,
+                t0,
+                streamed=True,
             )
-            self._tracker.record(
-                request_id=request.request_id,
-                provider=provider.name,
-                model=request.model or getattr(provider, "model", ""),
-                operation=request.inference_operation,
-                repo_id=request.repo_id,
-                result=result,
-                success=False,
-                error_category=error_category,
-            )
+            reconciled = True
+        finally:
+            # Ensure cancelled or interrupted streams always release reservations.
+            if not reconciled and reservation_id:
+                est_out = provider.estimate_tokens(accumulated) if accumulated else 0
+                self._quota.reconcile(
+                    reservation_id,
+                    actual_input_tokens=estimated_input,
+                    actual_output_tokens=est_out,
+                    success=False,
+                    error_category="cancelled",
+                    actual_cost_usd=None,
+                    cost_status="unknown",
+                )
 
-    # ------------------------------------------------------------------ #
-    # Reconcile + track
-    # ------------------------------------------------------------------ #
     def _reconcile_and_record(
         self,
         provider: LLMProvider,
@@ -363,7 +354,11 @@ class LLMGateway:
         t0: float,
         streamed: bool = False,
     ) -> None:
-        actual_input = result.usage.input if result.usage.provider_input is not None else estimated_input
+        actual_input = (
+            result.usage.provider_input
+            if result.usage.provider_input is not None
+            else estimated_input
+        )
         actual_output = result.usage.output
         success = result.error is None
 
@@ -373,47 +368,46 @@ class LLMGateway:
             actual_output_tokens=actual_output,
             success=success,
             error_category=result.error_category,
+            actual_cost_usd=result.usage.confirmed_cost_usd,
+            cost_status=result.usage.cost_status,
         )
 
         self._tracker.record(
             request_id=request.request_id,
             provider=provider.name,
-            model=request.model or getattr(provider, "model", ""),
+            model=result.model or request.model or getattr(provider, "model", ""),
             operation=request.inference_operation,
             repo_id=request.repo_id,
             result=result,
             success=success,
             error_category=result.error_category,
+            analysis_id=request.analysis_id,
         )
 
-    # ------------------------------------------------------------------ #
-    # Helpers
-    # ------------------------------------------------------------------ #
     def _budget_exceeded_result(
         self, request: GenerationRequest, decision: Any
     ) -> GenerationResult:
+        reason = getattr(decision, "reason", None) or "budget_exceeded"
         return GenerationResult(
             request_id=request.request_id,
             provider="gateway",
-            model=request.model or "",
+            model=request.model or self.cfg.openrouter_model,
             text="",
             usage=TokenUsage(),
             timing={"ttft_ms": None, "total_latency_ms": 0.0},
             error=(
-                "Sherlock's daily inference budget has been reached. "
+                f"Sherlock's inference budget has been reached ({reason}). "
                 "Please try again later or reduce context size."
             ),
             error_category="budget",
         )
 
     def _error_category(self, exc: Exception) -> str:
-        if isinstance(exc, GroqRateLimitError):
+        if isinstance(exc, OpenRouterRateLimitError):
             return "rate_limit"
         import httpx
 
-        if isinstance(exc, httpx.ConnectError):
-            return "network"
-        if isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError)):
+        if isinstance(exc, (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)):
             return "network"
         if isinstance(exc, httpx.TimeoutException):
             return "timeout"
@@ -423,15 +417,6 @@ class LLMGateway:
             return "provider"
         return "provider"
 
-    @staticmethod
-    def _json_dumps(obj: Any) -> str:
-        import json
-
-        return json.dumps(obj)
-
-    # ------------------------------------------------------------------ #
-    # Telemetry
-    # ------------------------------------------------------------------ #
     def get_usage_summary(self) -> Dict[str, Any]:
         return self._tracker.get_summary()
 
@@ -439,11 +424,19 @@ class LLMGateway:
         return self._tracker.get_recent_events(limit)
 
     def get_provider_health(self) -> Dict[str, Any]:
-        return {
-            name: p.check_health() for name, p in self._providers.items()
-        }
+        if "openrouter" not in self._providers:
+            return {
+                "openrouter": {
+                    "provider": "openrouter",
+                    "available": False,
+                    "configured": False,
+                    "model": self.cfg.openrouter_model,
+                    "error": "OPENROUTER_API_KEY is not configured.",
+                }
+            }
+        return {name: p.check_health() for name, p in self._providers.items()}
 
-    def is_provider_available(self, name: str) -> bool:
+    def is_provider_available(self, name: str = "openrouter") -> bool:
         return name in self._providers
 
     def close(self) -> None:
