@@ -141,6 +141,9 @@ class SherlockConfig(BaseModel):
     index_db_path: Path = Field(
         default_factory=lambda: Path(__file__).resolve().parent / "index" / "sherlock.db"
     )
+    checkpoint_db_path: Path = Field(
+        default_factory=lambda: Path(__file__).resolve().parent / "index" / "sherlock_checkpoints.db"
+    )
 
     # Ignored directories
     ignored_dirs: Set[str] = Field(
