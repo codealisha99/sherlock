@@ -65,6 +65,18 @@ class SherlockConfig(BaseModel):
     max_agent_rounds: int = Field(
         default_factory=lambda: int(os.getenv("SHERLOCK_MAX_AGENT_ROUNDS", "3"))
     )
+    tool_timeout_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("SHERLOCK_TOOL_TIMEOUT_SECONDS", "5.0"))
+    )
+    tool_max_output_bytes: int = Field(
+        default_factory=lambda: int(os.getenv("SHERLOCK_TOOL_MAX_OUTPUT_BYTES", "32768"))
+    )
+    max_tool_calls_per_analysis: int = Field(
+        default_factory=lambda: int(os.getenv("SHERLOCK_MAX_TOOL_CALLS_PER_ANALYSIS", "50"))
+    )
+    max_tool_calls_per_agent: int = Field(
+        default_factory=lambda: int(os.getenv("SHERLOCK_MAX_TOOL_CALLS_PER_AGENT", "15"))
+    )
     llm_daily_request_budget: int = Field(
         default_factory=lambda: int(os.getenv("LLM_DAILY_REQUEST_BUDGET", "100"))
     )

@@ -57,13 +57,21 @@ class DataIntegrationAnalystAgent(BaseAgent):
 
     def _build_prompt(self, ctx: AnalysisContext) -> str:
         index = ctx.index
-        # Gather DB search matches
-        db_matches = ctx.search.find_database_usage() if ctx.search else []
-        db_snippets = [f"{m.file}:{m.line_number} -> {m.matched_text}" for m in db_matches[:25]]
+        # Gather DB search matches via centralized registry when available
+        db_res = self.invoke_tool(ctx, "code_search", {"query": "sqlite3|SELECT|INSERT|create_engine", "search_mode": "regex", "limit": 25})
+        if db_res and db_res.success and db_res.data.get("results"):
+            db_snippets = [f"{r['file_path']}:{r['start_line']} -> {r['snippet']}" for r in db_res.data["results"][:25]]
+        else:
+            db_matches = ctx.search.find_database_usage() if ctx.search else []
+            db_snippets = [f"{m.file}:{m.line_number} -> {m.matched_text}" for m in db_matches[:25]]
 
-        # Gather external API search matches
-        ext_matches = ctx.search.find_external_integrations() if ctx.search else []
-        ext_snippets = [f"{m.file}:{m.line_number} -> {m.matched_text}" for m in ext_matches[:25]]
+        # Gather external API search matches via centralized registry when available
+        ext_res = self.invoke_tool(ctx, "code_search", {"query": "httpx|requests|openrouter|fetch\\(", "search_mode": "regex", "limit": 25})
+        if ext_res and ext_res.success and ext_res.data.get("results"):
+            ext_snippets = [f"{r['file_path']}:{r['start_line']} -> {r['snippet']}" for r in ext_res.data["results"][:25]]
+        else:
+            ext_matches = ctx.search.find_external_integrations() if ctx.search else []
+            ext_snippets = [f"{m.file}:{m.line_number} -> {m.matched_text}" for m in ext_matches[:25]]
 
         return (
             f"Project: {index.project_name}\n"

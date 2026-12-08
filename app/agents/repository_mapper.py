@@ -59,16 +59,24 @@ class RepositoryMapperAgent(BaseAgent):
         index = ctx.index
         files_sample = [f"{f.path} ({f.language}, {f.size_bytes}B)" for f in index.files[:100]]
 
-        # Read dependency files if available
+        # Read dependency files via centralized registry when available
         deps_content = []
         for dep_file in index.dependency_files[:3]:
-            content, _ = ctx.fs.read_file(dep_file, max_bytes=3000)
+            res = self.invoke_tool(ctx, "file_inspection", {"file_path": dep_file, "start_line": 1, "end_line": 120})
+            if res and res.success:
+                content = "\n".join(res.data.get("lines", []))
+            else:
+                content, _ = ctx.fs.read_file(dep_file, max_bytes=3000)
             deps_content.append(f"--- {dep_file} ---\n{content}\n")
 
-        # Read config files sample
+        # Read config files sample via centralized registry when available
         cfg_content = []
         for cfg_file in index.config_files[:3]:
-            content, _ = ctx.fs.read_file(cfg_file, max_bytes=2000)
+            res = self.invoke_tool(ctx, "file_inspection", {"file_path": cfg_file, "start_line": 1, "end_line": 80})
+            if res and res.success:
+                content = "\n".join(res.data.get("lines", []))
+            else:
+                content, _ = ctx.fs.read_file(cfg_file, max_bytes=2000)
             cfg_content.append(f"--- {cfg_file} ---\n{content}\n")
 
         return (

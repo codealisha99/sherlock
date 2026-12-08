@@ -291,6 +291,12 @@ class SherlockGraphOrchestrator:
                     "executed_agents": executed,
                     "agent_results": agent_results,
                     "evidence": evidence,
+                    "tool_results": {
+                        **dict(state.get("tool_results", {})),
+                        agent_key: [
+                            t for t in ctx.tool_invocations if t.get("agent_name") == display_name or t.get("agent_name") == agent.name
+                        ],
+                    },
                     "latency_metrics": latency_metrics,
                 }
             except Exception as exc:  # noqa: BLE001

@@ -11,8 +11,11 @@ from typing import Dict, List, Optional, Any
 from pydantic import BaseModel, Field
 
 from app.tools.filesys import SafeFilesystem
+from app.tools.registry import ScopedToolView, SherlockToolRegistry
 from app.tools.repository_scanner import RepositoryIndex, RepositoryScanner
+from app.tools.repository_tools import RepositoryToolBackend, register_repository_tools
 from app.tools.code_search import CodeSearch
+from config import config
 from app.analysis.models import (
     RepositoryMap,
     FlowAnalysis,
@@ -34,6 +37,8 @@ class AnalysisContext:
         self.scanner = RepositoryScanner(self.project_path)
         self.index: Optional[RepositoryIndex] = None
         self.search: Optional[CodeSearch] = None
+        self.tool_registry: Optional[SherlockToolRegistry] = None
+        self.tool_invocations: List[Dict[str, Any]] = []
 
         # Agent outputs
         self.repository_map: Optional[RepositoryMap] = None
@@ -60,11 +65,39 @@ class AnalysisContext:
         self.completed_at: Optional[str] = None
 
     def initialize_index(self) -> RepositoryIndex:
-        """Scan repository and create index and search tools."""
+        """Scan repository and create index, search tools, and centralized tool registry."""
         self.status = "indexing"
         self.index = self.scanner.scan()
         self.search = CodeSearch(self.index, self.fs)
+        self.tool_registry = SherlockToolRegistry(
+            max_calls_per_analysis=config.max_tool_calls_per_analysis,
+            max_calls_per_agent=config.max_tool_calls_per_agent,
+            default_timeout_seconds=config.tool_timeout_seconds,
+            default_max_output_bytes=config.tool_max_output_bytes,
+        )
+        backend = RepositoryToolBackend(
+            repo_root=self.project_path,
+            fs=self.fs,
+            repo_index=self.index,
+            code_search=self.search,
+            sherlock_cfg=config,
+            default_repo_id=self.project_path.name,
+        )
+        register_repository_tools(self.tool_registry, backend)
         return self.index
+
+    def get_tools_for_agent(
+        self, agent_name: str, allowed_tools: List[str]
+    ) -> Optional[ScopedToolView]:
+        """Return a scoped, read-only tool view for the specified agent."""
+        if self.tool_registry is None:
+            return None
+        return self.tool_registry.scoped_for_agent(
+            agent_name=agent_name,
+            allowed_tools=allowed_tools,
+            analysis_id=self.analysis_id,
+            repository_id=self.project_path.name,
+        )
 
     def update_agent_status(self, agent_name: str, status: str):
         """Update live status for an agent ('running', 'completed', 'failed')."""

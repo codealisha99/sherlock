@@ -61,10 +61,14 @@ class FlowTracerAgent(BaseAgent):
                 for rd in f.ast_info.route_decorators:
                     ast_routes.append(f"{f.path} -> {rd}")
 
-        # Gather main entry point snippet
+        # Gather main entry point snippet via centralized registry
         entry_snippet = ""
         for ep in index.entry_points[:2]:
-            content, _ = ctx.fs.read_file(ep, max_bytes=3000)
+            res = self.invoke_tool(ctx, "file_inspection", {"file_path": ep, "start_line": 1, "end_line": 120})
+            if res and res.success:
+                content = "\n".join(res.data.get("lines", []))
+            else:
+                content, _ = ctx.fs.read_file(ep, max_bytes=3000)
             entry_snippet += f"\n--- Entry point: {ep} ---\n{content}\n"
 
         return (

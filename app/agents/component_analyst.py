@@ -67,11 +67,15 @@ class ComponentAnalystAgent(BaseAgent):
                             f"Function: {fn.name}({', '.join(fn.args)}) in {f.path} (decorators: {fn.decorators})"
                         )
 
-        # Grab code snippets of top 3 files
+        # Grab code snippets of top 5 files via centralized registry
         sample_code = []
         for f in index.files[:5]:
             if not f.is_binary and f.extension in (".py", ".js", ".ts"):
-                content, _ = ctx.fs.read_file(f.path, max_bytes=2500)
+                res = self.invoke_tool(ctx, "file_inspection", {"file_path": f.path, "start_line": 1, "end_line": 100})
+                if res and res.success:
+                    content = "\n".join(res.data.get("lines", []))
+                else:
+                    content, _ = ctx.fs.read_file(f.path, max_bytes=2500)
                 sample_code.append(f"=== {f.path} ===\n{content}\n")
 
         return (

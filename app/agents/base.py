@@ -16,10 +16,21 @@ from pydantic import BaseModel
 from app.analysis.context import AnalysisContext
 from app.llm.gateway import LLMGateway
 from app.llm.models import GenerationRequest
+from app.tools.registry import ScopedToolView
+from app.tools.schemas import ToolResult
 from config import config, SherlockConfig
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
+
+AGENT_ALLOWED_TOOLS: Dict[str, List[str]] = {
+    "Repository Mapper": ["ast_info", "dependency_lookup", "file_inspection"],
+    "Flow Tracer": ["code_search", "call_graph_lookup", "file_inspection", "ast_info"],
+    "Component Analyst": ["symbol_lookup", "ast_info", "file_inspection", "call_graph_lookup"],
+    "Data & Integration Analyst": ["code_search", "dependency_lookup", "file_inspection"],
+    "Gap Analyst": ["code_search", "symbol_lookup", "call_graph_lookup", "file_inspection"],
+    "Teacher": ["symbol_lookup", "ast_info", "code_search", "file_inspection"],
+}
 
 
 class BaseAgent(ABC):
@@ -36,6 +47,36 @@ class BaseAgent(ABC):
         self.description = description
         self.cfg = sherlock_cfg or config
         self.gateway = gateway
+
+    def get_allowed_tools(self) -> List[str]:
+        """Return the allowlisted tool names for this agent."""
+        return list(AGENT_ALLOWED_TOOLS.get(self.name, []))
+
+    def get_tool_view(self, ctx: AnalysisContext) -> Optional[ScopedToolView]:
+        """Return a controlled, read-only ScopedToolView for this agent."""
+        return ctx.get_tools_for_agent(self.name, self.get_allowed_tools())
+
+    def invoke_tool(
+        self,
+        ctx: AnalysisContext,
+        tool_name: str,
+        raw_input: Optional[Dict[str, Any]] = None,
+    ) -> Optional[ToolResult]:
+        """Execute a registered tool via the agent's scoped view and record metadata."""
+        view = self.get_tool_view(ctx)
+        if view is None:
+            return None
+        result = view.execute(tool_name, raw_input or {})
+        ctx.tool_invocations.append(
+            {
+                "tool_name": result.tool_name,
+                "agent_name": self.name,
+                "success": result.success,
+                "error": result.error,
+                "metadata": result.metadata.model_dump(),
+            }
+        )
+        return result
 
     @abstractmethod
     def get_system_prompt(self) -> str:
