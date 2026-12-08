@@ -1,11 +1,11 @@
 """Sherlock Configuration Module
 
 Central configuration for the model-free codebase intelligence engine,
-static analysis parameters, index storage, and optional Ollama integration.
+static analysis parameters, index storage, and optional OpenRouter integration.
 
-Sherlock operates entirely without an LLM by default. Ollama is an optional
-enhancement that is never initialized or required during normal startup,
-indexing, searching, or querying.
+Sherlock operates deterministically without an LLM by default. OpenRouter is an
+optional enhancement that is only invoked when enabled and configured with an
+API key.
 """
 
 from pathlib import Path
@@ -14,42 +14,57 @@ from typing import List, Optional, Set
 from pydantic import BaseModel, Field
 
 
+def _optional_float_env(name: str) -> Optional[float]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    return float(raw)
+
+
 class SherlockConfig(BaseModel):
     """Configuration settings for Sherlock."""
 
-    # Optional Ollama settings (never used during normal model-free operation)
-    ollama_host: str = Field(
-        default_factory=lambda: os.getenv("SHERLOCK_OLLAMA_HOST", "http://localhost:11434")
-    )
-    model_name: str = Field(
-        default_factory=lambda: os.getenv("SHERLOCK_MODEL", "qwen3-coder:30b")
-    )
-    timeout_seconds: int = Field(
-        default_factory=lambda: int(os.getenv("SHERLOCK_TIMEOUT", "120"))
-    )
-    max_retries: int = Field(default=2)
-
     # ------------------------------------------------------------------ #
-    # LLM Gateway configuration (GroqCloud + Ollama provider selection)
+    # OpenRouter LLM Gateway configuration (sole active LLM provider)
     # ------------------------------------------------------------------ #
-    # Provider selection: "groq" or "ollama". Defaults to ollama if Groq
-    # API key is not configured, otherwise groq.
-    llm_provider: str = Field(
-        default_factory=lambda: os.getenv("LLM_PROVIDER", "ollama")
+    llm_enabled: bool = Field(
+        default_factory=lambda: os.getenv("SHERLOCK_LLM_ENABLED", "false").strip().lower() == "true"
+    )
+    openrouter_api_key: str = Field(
+        default_factory=lambda: os.getenv("OPENROUTER_API_KEY", "").strip()
+    )
+    openrouter_model: str = Field(
+        default_factory=lambda: os.getenv("OPENROUTER_MODEL", "").strip()
+    )
+    openrouter_base_url: str = Field(
+        default_factory=lambda: os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").strip()
+    )
+    openrouter_timeout_seconds: int = Field(
+        default_factory=lambda: int(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "60"))
+    )
+    openrouter_max_retries: int = Field(
+        default_factory=lambda: int(os.getenv("OPENROUTER_MAX_RETRIES", "2"))
+    )
+    openrouter_site_url: str = Field(
+        default_factory=lambda: os.getenv("OPENROUTER_SITE_URL", "").strip()
+    )
+    openrouter_app_name: str = Field(
+        default_factory=lambda: os.getenv("OPENROUTER_APP_NAME", "Sherlock").strip()
     )
 
-    # GroqCloud settings (only used when LLM_PROVIDER=groq).
-    llm_groq_api_key: str = Field(
-        default_factory=lambda: os.getenv("GROQ_API_KEY", "")
+    # Authoritative application-level budget and spend protection (UTC-based).
+    llm_max_monthly_spend_usd: Optional[float] = Field(
+        default_factory=lambda: _optional_float_env("SHERLOCK_MAX_MONTHLY_SPEND")
     )
-    llm_groq_model: str = Field(
-        default_factory=lambda: os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    llm_max_request_spend_usd: Optional[float] = Field(
+        default_factory=lambda: _optional_float_env("SHERLOCK_MAX_REQUEST_SPEND")
     )
-    llm_groq_timeout_seconds: int = Field(
-        default_factory=lambda: int(os.getenv("GROQ_TIMEOUT_SECONDS", "45"))
+    llm_max_analysis_spend_usd: Optional[float] = Field(
+        default_factory=lambda: _optional_float_env("SHERLOCK_MAX_ANALYSIS_SPEND")
     )
-
-    # Strict free-tier budget protection (UTC-based daily windows).
+    max_agent_rounds: int = Field(
+        default_factory=lambda: int(os.getenv("SHERLOCK_MAX_AGENT_ROUNDS", "3"))
+    )
     llm_daily_request_budget: int = Field(
         default_factory=lambda: int(os.getenv("LLM_DAILY_REQUEST_BUDGET", "100"))
     )
@@ -67,6 +82,12 @@ class SherlockConfig(BaseModel):
     )
     llm_max_output_tokens: int = Field(
         default_factory=lambda: int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "1500"))
+    )
+    timeout_seconds: int = Field(
+        default_factory=lambda: int(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "60"))
+    )
+    max_retries: int = Field(
+        default_factory=lambda: int(os.getenv("OPENROUTER_MAX_RETRIES", "2"))
     )
 
     # Quota database path (SQLite, durable usage/reservation records).

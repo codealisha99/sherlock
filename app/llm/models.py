@@ -1,8 +1,8 @@
 """Structured request/result types and provider protocol for the LLM Gateway.
 
-Defines a small, provider-agnostic interface so Sherlock can route inference
-through GroqCloud, local Ollama, or future providers without leaking
-provider-specific details into the RAG pipeline or six-agent architecture.
+Defines a small, provider-agnostic interface so Sherlock routes inference
+through OpenRouter without leaking provider-specific details into the RAG
+pipeline or agent architecture.
 """
 
 from __future__ import annotations
@@ -45,7 +45,10 @@ class GenerationRequest:
     request_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     inference_operation: str = "unknown"
     repo_id: Optional[str] = None
+    analysis_id: Optional[str] = None
     context_hash: Optional[str] = None
+    estimated_cost_usd: Optional[float] = None
+    max_retries: Optional[int] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def to_prompt(self) -> str:
@@ -77,6 +80,8 @@ class TokenUsage:
     estimated_output: int = 0
     provider_input: Optional[int] = None
     provider_output: Optional[int] = None
+    confirmed_cost_usd: Optional[float] = None
+    cost_status: str = "unknown"  # "confirmed", "estimated", or "unknown"
 
     @property
     def input(self) -> int:
@@ -104,6 +109,7 @@ class GenerationResult:
     finish_reason: Optional[str] = None
     error: Optional[str] = None
     error_category: Optional[str] = None  # "budget", "provider", "network", "timeout", "rate_limit"
+    retries: int = 0
 
     @property
     def ttft_ms(self) -> Optional[float]:
