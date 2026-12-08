@@ -55,7 +55,7 @@ class RepositoryToolBackend:
         self.repo_root = Path(repo_root).resolve()
         self.fs = fs or SafeFilesystem(self.repo_root, self.cfg)
         self.repo_index = repo_index
-        self.code_search = code_search or (
+        self._code_search_engine = code_search or (
             CodeSearch(self.repo_index, self.fs) if self.repo_index is not None else None
         )
         self.default_repo_id = default_repo_id
@@ -195,8 +195,8 @@ class RepositoryToolBackend:
                 finally:
                     store.close()
 
-        if not results and self.code_search is not None:
-            matches = self.code_search.search_pattern(params.query, max_results=params.limit)
+        if not results and self._code_search_engine is not None:
+            matches = self._code_search_engine.search_pattern(params.query, max_results=params.limit)
             for m in matches:
                 if params.file_path and m.file != params.file_path:
                     continue
@@ -292,7 +292,7 @@ class RepositoryToolBackend:
         if store is not None and repo_id:
             try:
                 if store.get_repository(repo_id) is not None:
-                    refs = store.get_symbol_references(repo_id, params.symbol_name, limit=params.limit)
+                    refs = store.get_symbol_references(repo_id, symbol_name=params.symbol_name)[: params.limit]
                     for r in refs:
                         edges.append(
                             {
@@ -309,8 +309,8 @@ class RepositoryToolBackend:
             finally:
                 store.close()
 
-        if not edges and self.code_search is not None:
-            matches = self.code_search.find_symbol_usages(params.symbol_name)
+        if not edges and self._code_search_engine is not None:
+            matches = self._code_search_engine.find_symbol_usages(params.symbol_name)
             for m in matches[: params.limit]:
                 edges.append(
                     {
