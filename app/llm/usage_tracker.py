@@ -33,6 +33,10 @@ class InferenceEvent:
     total_latency_ms: Optional[float]
     success: bool
     error_category: Optional[str] = None
+    analysis_id: Optional[str] = None
+    confirmed_cost_usd: Optional[float] = None
+    cost_status: str = "unknown"
+    retries: int = 0
 
 
 class UsageTracker:
@@ -59,6 +63,7 @@ class UsageTracker:
         result: GenerationResult,
         success: bool = True,
         error_category: Optional[str] = None,
+        analysis_id: Optional[str] = None,
     ) -> None:
         """Record a completed inference event."""
         event = InferenceEvent(
@@ -75,6 +80,10 @@ class UsageTracker:
             total_latency_ms=result.total_latency_ms,
             success=success,
             error_category=error_category,
+            analysis_id=analysis_id,
+            confirmed_cost_usd=result.usage.confirmed_cost_usd,
+            cost_status=result.usage.cost_status,
+            retries=result.retries,
         )
 
         record = UsageRecord(
@@ -91,6 +100,10 @@ class UsageTracker:
             total_latency_ms=event.total_latency_ms,
             success=event.success,
             error_category=event.error_category,
+            analysis_id=event.analysis_id,
+            confirmed_cost_usd=event.confirmed_cost_usd,
+            cost_status=event.cost_status,
+            retries=event.retries,
         )
         self.quota_manager.record_usage(record)
 
