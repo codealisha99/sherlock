@@ -187,6 +187,8 @@ class LLMGateway:
             operation=request.inference_operation,
         )
         if not decision.allowed:
+            if stream:
+                return self._budget_exceeded_stream(request, decision)
             return self._budget_exceeded_result(request, decision)
 
         reservation_id = decision.reservation_id
@@ -196,7 +198,7 @@ class LLMGateway:
         try:
             if stream:
                 return self._stream_with_reconcile(
-                    provider, request, reservation_id, estimated_input, max_output, t0
+                    provider, request, reservation_id, estimated_input, max_output, start_wall, t0
                 )
             result = provider.generate(request)
             self._reconcile_and_record(
@@ -236,6 +238,17 @@ class LLMGateway:
     # ------------------------------------------------------------------ #
     # Streaming with reconcile
     # ------------------------------------------------------------------ #
+    async def _budget_exceeded_stream(
+        self, request: GenerationRequest, decision: Any
+    ) -> AsyncGenerator[str, None]:
+        """Yield a normalized budget-exceeded error marker for streaming calls."""
+        reason = getattr(decision, "reason", None) or "budget_exceeded"
+        message = (
+            f"Sherlock's inference budget has been reached ({reason}). "
+            "Please try again later or reduce context size."
+        )
+        yield f"__error__:{self._json_dumps({'message': message, 'error_category': 'budget'})}__\n"
+
     async def _stream_with_reconcile(
         self,
         provider: LLMProvider,
@@ -243,6 +256,7 @@ class LLMGateway:
         reservation_id: str,
         estimated_input: int,
         max_output: int,
+        start_wall: float,
         t0: float,
     ):
         """Async generator that streams chunks and reconciles at the end."""
@@ -349,7 +363,7 @@ class LLMGateway:
         t0: float,
         streamed: bool = False,
     ) -> None:
-        actual_input = estimated_input
+        actual_input = result.usage.input if result.usage.provider_input is not None else estimated_input
         actual_output = result.usage.output
         success = result.error is None
 

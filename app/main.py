@@ -453,7 +453,9 @@ def cmd_ask(args) -> int:
 
     pipeline = RAGPipeline(indexer=indexer)
 
-    # Attach the LLM Gateway if AI is enabled (Groq/Ollama provider).
+    # Attach the LLM Gateway if available (from server handler or initialized when enabled).
+    from app.api.routes import SherlockRequestHandler
+
     gateway = getattr(SherlockRequestHandler, "gateway", None)
     if gateway is not None:
         pipeline.gateway = gateway

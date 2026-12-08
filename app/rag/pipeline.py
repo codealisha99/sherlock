@@ -267,7 +267,12 @@ class RAGPipeline:
 
             generation_latency_ms = (time.monotonic() - generation_start) * 1000
             metadata.generation_latency_ms = round(generation_latency_ms, 2)
-            metadata.model_name = getattr(self.ollama_client, "model", None)
+            if self.gateway is not None:
+                metadata.model_name = getattr(self, "_last_model_name", None) or getattr(
+                    getattr(self.gateway, "cfg", None), "openrouter_model", None
+                )
+            else:
+                metadata.model_name = getattr(self.ollama_client, "model", None)
 
             if not answer_text or not answer_text.strip():
                 result.abstained = True
@@ -620,7 +625,10 @@ class RAGPipeline:
                         if chunk.startswith("__error__:"):
                             import json
 
-                            payload = json.loads(chunk[len("__error__:") : -2])
+                            raw_err = chunk[len("__error__:") :].strip()
+                            if raw_err.endswith("__"):
+                                raw_err = raw_err[:-2]
+                            payload = json.loads(raw_err)
                             raise RuntimeError(payload.get("message", "Stream error"))
                         accumulated_answer += chunk
                         token_count += 1
@@ -672,7 +680,12 @@ class RAGPipeline:
 
             generation_latency_ms = (time.monotonic() - generation_start) * 1000
             metadata.generation_latency_ms = round(generation_latency_ms, 2)
-            metadata.model_name = getattr(self.ollama_client, "model", None)
+            if self.gateway is not None:
+                metadata.model_name = getattr(self, "_last_model_name", None) or getattr(
+                    getattr(self.gateway, "cfg", None), "openrouter_model", None
+                )
+            else:
+                metadata.model_name = getattr(self.ollama_client, "model", None)
 
             if not accumulated_answer or not accumulated_answer.strip():
                 yield {
