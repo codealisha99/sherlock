@@ -703,25 +703,22 @@ def cmd_summary(args) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# Existing Ollama-powered paths (kept for backward compatibility)
+# OpenRouter-powered multi-agent analysis
 # --------------------------------------------------------------------------- #
-def _run_ollama_analyze(project_dir: str):
+def _run_analyze(project_dir: str):
     from app.orchestrator.orchestrator import Orchestrator
-    from app.llm.ollama_client import OllamaClient
 
-    llm = OllamaClient()
-    health = llm.check_health()
-    if health["available"]:
-        print(f"[*] Local Ollama: CONNECTED ({health['configured_model']})")
-        if not health["model_ready"]:
-            print(
-                f"[!] Warning: model '{health['configured_model']}' not found. "
-                f"Available: {', '.join(health['installed_models']) or 'None'}"
-            )
+    gateway = LLMGateway()
+    health = gateway.get_provider_health().get("openrouter", {})
+    if health.get("available"):
+        print(f"[*] OpenRouter: CONFIGURED ({health.get('model')})")
     else:
-        print(f"[!] Local Ollama: OFFLINE at {llm.host}; static fallback will be used.")
+        print(
+            "[!] OpenRouter: NOT CONFIGURED (set OPENROUTER_API_KEY and OPENROUTER_MODEL); "
+            "deterministic static AST fallback will be used."
+        )
 
-    orchestrator = Orchestrator(llm_client=llm)
+    orchestrator = Orchestrator(gateway=gateway)
 
     def on_progress(ctx):
         print(f"  -> [{ctx.current_agent}] Status: {ctx.status}")
@@ -744,16 +741,15 @@ def _run_ollama_analyze(project_dir: str):
 def run_server(host: str, port: int, auto_open: bool = False, enable_ai: bool = False):
     """Run the multi-threaded HTTP web server.
 
-    By default (enable_ai=False), Ollama is never imported or contacted.
+    By default (enable_ai=False), OpenRouter is never contacted.
     The model-free /api/index/* endpoints work without any AI provider.
-    Set enable_ai=True to enable the optional Ollama-powered /api/analyze path.
+    Set enable_ai=True to enable the optional OpenRouter-powered /api/analyze path.
     """
     import webbrowser
     from http.server import ThreadingHTTPServer
 
     from app.api.routes import SherlockRequestHandler
 
-    # Only initialize the Ollama-powered orchestrator when AI is explicitly enabled.
     if enable_ai:
         from app.orchestrator.orchestrator import Orchestrator
 
@@ -772,8 +768,8 @@ def run_server(host: str, port: int, auto_open: bool = False, enable_ai: bool = 
     url = f"http://{host}:{port}" if host != "0.0.0.0" else f"http://localhost:{port}"
     print(f"[*] Sherlock Codebase Explorer running at: {url}")
     if not enable_ai:
-        print("[*] AI integration disabled. Core indexing/search works without Ollama.")
-        print("[*] Use --enable-ai to enable optional Ollama-powered analysis.")
+        print("[*] AI integration disabled. Core indexing/search works without OpenRouter.")
+        print("[*] Use --enable-ai to enable optional OpenRouter-powered analysis.")
     print("[*] Press Ctrl+C to stop the server.\n")
 
     if auto_open:
@@ -904,8 +900,8 @@ def main():
     )
     p_langsmith_eval.set_defaults(func=cmd_langsmith_eval)
 
-    # --- Existing Ollama-powered flags (backward compatible) ---
-    parser.add_argument("--analyze", "-a", type=str, help="Path to local repository to analyze via Ollama multi-agent pipeline")
+    # --- OpenRouter-powered analysis flags ---
+    parser.add_argument("--analyze", "-a", type=str, help="Path to local repository to analyze via multi-agent pipeline")
     parser.add_argument("--serve", "-s", action="store_true", default=True, help="Start the web server (default)")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Server host (default: 127.0.0.1, loopback only)")
     parser.add_argument("--port", "-p", type=int, default=8080, help="Server port (default: 8080)")
@@ -913,7 +909,7 @@ def main():
     parser.add_argument(
         "--enable-ai",
         action="store_true",
-        help="Enable optional Ollama AI integration (disabled by default; core functions work without AI)",
+        help="Enable optional OpenRouter AI integration (disabled by default; core functions work without AI)",
     )
 
     args = parser.parse_args()
@@ -922,7 +918,7 @@ def main():
         return args.func(args)
 
     if args.analyze:
-        return _run_ollama_analyze(args.analyze)
+        return _run_analyze(args.analyze)
 
     run_server(args.host, args.port, auto_open=args.open, enable_ai=args.enable_ai)
     return 0

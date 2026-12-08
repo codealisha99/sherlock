@@ -60,11 +60,16 @@ class SherlockRequestHandler(BaseHTTPRequestHandler):
 
         # 1. Health check
         if path == "/api/health":
-            if self.enable_ai and self.orchestrator:
-                health = self.orchestrator.llm.check_health()
+            if self.enable_ai and self.gateway:
+                provider_health = self.gateway.get_provider_health().get("openrouter", {})
+                health = {**provider_health, "ai_enabled": True}
             else:
-                health = {"available": False, "ai_enabled": False}
-            self._send_json({"status": "ok", "ollama": health})
+                health = {
+                    "provider": "openrouter",
+                    "available": False,
+                    "ai_enabled": False,
+                }
+            self._send_json({"status": "ok", "llm": health, "provider": "openrouter"})
             return
 
         # 1b. Model-free: list indexed repositories
@@ -330,7 +335,7 @@ class SherlockRequestHandler(BaseHTTPRequestHandler):
             # AI analysis requires explicit opt-in
             if not self.enable_ai:
                 self._send_error_json(
-                    "AI analysis is disabled. Start Sherlock with --enable-ai to use Ollama-powered analysis, "
+                    "AI analysis is disabled. Start Sherlock with --enable-ai to use OpenRouter-powered analysis, "
                     "or use the model-free endpoints (/api/index/*) instead.",
                     status_code=403,
                 )
