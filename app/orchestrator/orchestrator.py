@@ -1,15 +1,14 @@
 """Sherlock Orchestrator.
 
-Coordinates the multi-agent pipeline:
+Coordinates the multi-agent pipeline via LangGraph (SherlockGraphOrchestrator):
 1. Validates project path
 2. Scans and indexes codebase (AST & hierarchy)
-3. Sequentially executes the 6 specialized agents
+3. Executes conditionally selected agents with SQLite checkpointing
 4. Aggregates findings into the shared AnalysisContext
 5. Persists structured JSON and Markdown artifacts
 6. Emits live progress events for web UI
 """
 
-import datetime
 import logging
 from pathlib import Path
 from typing import Optional, Callable, Dict, Any
@@ -18,13 +17,8 @@ from config import config, SherlockConfig
 from app.analysis.context import AnalysisContext
 from app.analysis.artifacts import ArtifactManager
 from app.analysis.models import TenPageReport
-from app.agents.repository_mapper import RepositoryMapperAgent
-from app.agents.flow_tracer import FlowTracerAgent
-from app.agents.component_analyst import ComponentAnalystAgent
-from app.agents.data_integration_analyst import DataIntegrationAnalystAgent
-from app.agents.gap_analyst import GapAnalystAgent
-from app.agents.teacher import TeacherAgent
 from app.llm.gateway import LLMGateway
+from app.orchestrator.graph import SherlockGraphOrchestrator
 
 logger = logging.getLogger(__name__)
 
@@ -40,29 +34,21 @@ class Orchestrator:
         self.cfg = sherlock_cfg or config
         self.gateway = gateway or LLMGateway(self.cfg)
         self.artifact_mgr = ArtifactManager(self.cfg.workspace_dir)
+        self.graph_orchestrator = SherlockGraphOrchestrator(
+            sherlock_cfg=self.cfg,
+            gateway=self.gateway,
+        )
 
         # In-memory registry of analyses
         self.active_analyses: Dict[str, AnalysisContext] = {}
 
-        # Instantiate specialized agents
-        self.agent_mapper = RepositoryMapperAgent(
-            gateway=self.gateway, sherlock_cfg=self.cfg
-        )
-        self.agent_flow = FlowTracerAgent(
-            gateway=self.gateway, sherlock_cfg=self.cfg
-        )
-        self.agent_component = ComponentAnalystAgent(
-            gateway=self.gateway, sherlock_cfg=self.cfg
-        )
-        self.agent_data = DataIntegrationAnalystAgent(
-            gateway=self.gateway, sherlock_cfg=self.cfg
-        )
-        self.agent_gap = GapAnalystAgent(
-            gateway=self.gateway, sherlock_cfg=self.cfg
-        )
-        self.agent_teacher = TeacherAgent(
-            gateway=self.gateway, sherlock_cfg=self.cfg
-        )
+        # Expose agent instances for direct inspection/testing compatibility
+        self.agent_mapper = self.graph_orchestrator.agents["repository_mapper"]
+        self.agent_flow = self.graph_orchestrator.agents["flow_tracer"]
+        self.agent_component = self.graph_orchestrator.agents["component_analyst"]
+        self.agent_data = self.graph_orchestrator.agents["data_integration_analyst"]
+        self.agent_gap = self.graph_orchestrator.agents["gap_analyst"]
+        self.agent_teacher = self.graph_orchestrator.agents["teacher"]
 
     def run_analysis(
         self,
@@ -70,10 +56,7 @@ class Orchestrator:
         analysis_id: Optional[str] = None,
         progress_callback: Optional[Callable[[AnalysisContext], None]] = None,
     ) -> TenPageReport:
-        """
-        Execute the full 6-agent analysis pipeline synchronously.
-        Can be run in a background thread by the web server.
-        """
+        """Execute the full LangGraph-orchestrated analysis pipeline."""
         path = Path(project_path).resolve()
         if not path.exists():
             raise ValueError(f"Project directory does not exist: {path}")
@@ -83,77 +66,45 @@ class Orchestrator:
         ctx = AnalysisContext(project_path=path, analysis_id=analysis_id)
         self.active_analyses[ctx.analysis_id] = ctx
 
-        def notify(stage: str):
-            ctx.status = stage
+        try:
+            final_state = self.graph_orchestrator.run(
+                ctx=ctx,
+                user_question="Analyze repository architecture",
+                mode="full_analysis",
+                progress_callback=progress_callback,
+            )
+            if final_state.get("fatal_error"):
+                raise RuntimeError("; ".join(final_state.get("errors") or ["Analysis failed"]))
+
+            self.artifact_mgr.save_all_artifacts(ctx)
+            logger.info("[%s] Analysis complete! Artifacts saved.", ctx.analysis_id)
+            return ctx.ten_page_report  # type: ignore[return-value]
+        except Exception as e:
+            logger.error("[%s] Analysis failed: %s", ctx.analysis_id, e, exc_info=True)
+            ctx.status = "failed"
+            ctx.errors.append(str(e))
             if progress_callback:
                 try:
                     progress_callback(ctx)
-                except Exception as e:
-                    logger.warning(f"Progress callback error: {e}")
-
-        try:
-            # Stage 0: Indexing
-            logger.info(f"[{ctx.analysis_id}] Indexing codebase at {path}...")
-            notify("indexing")
-            ctx.initialize_index()
-
-            # Stage 1: Repository Mapper
-            logger.info(f"[{ctx.analysis_id}] Running Agent 1: Repository Mapper...")
-            ctx.update_agent_status("Repository Mapper", "running")
-            notify("running_mapper")
-            self.agent_mapper.run(ctx)
-            ctx.update_agent_status("Repository Mapper", "completed")
-
-            # Stage 2: Flow Tracer
-            logger.info(f"[{ctx.analysis_id}] Running Agent 2: Flow Tracer...")
-            ctx.update_agent_status("Flow Tracer", "running")
-            notify("running_flows")
-            self.agent_flow.run(ctx)
-            ctx.update_agent_status("Flow Tracer", "completed")
-
-            # Stage 3: Component Analyst
-            logger.info(f"[{ctx.analysis_id}] Running Agent 3: Component Analyst...")
-            ctx.update_agent_status("Component Analyst", "running")
-            notify("running_components")
-            self.agent_component.run(ctx)
-            ctx.update_agent_status("Component Analyst", "completed")
-
-            # Stage 4: Data & Integration Analyst
-            logger.info(f"[{ctx.analysis_id}] Running Agent 4: Data & Integration Analyst...")
-            ctx.update_agent_status("Data Analyst", "running")
-            notify("running_data")
-            self.agent_data.run(ctx)
-            ctx.update_agent_status("Data Analyst", "completed")
-
-            # Stage 5: Gap Analyst
-            logger.info(f"[{ctx.analysis_id}] Running Agent 5: Gap Analyst...")
-            ctx.update_agent_status("Gap Analyst", "running")
-            notify("running_gaps")
-            self.agent_gap.run(ctx)
-            ctx.update_agent_status("Gap Analyst", "completed")
-
-            # Stage 6: Teacher Agent
-            logger.info(f"[{ctx.analysis_id}] Running Agent 6: Teacher Agent...")
-            ctx.update_agent_status("Teacher", "running")
-            notify("running_teacher")
-            self.agent_teacher.run(ctx)
-            ctx.update_agent_status("Teacher", "completed")
-
-            # Finalize & Persist
-            ctx.status = "completed"
-            ctx.completed_at = datetime.datetime.now().isoformat()
-            self.artifact_mgr.save_all_artifacts(ctx)
-            notify("completed")
-            logger.info(f"[{ctx.analysis_id}] Analysis complete! Artifacts saved.")
-
-            return ctx.ten_page_report
-
-        except Exception as e:
-            logger.error(f"[{ctx.analysis_id}] Analysis failed: {e}", exc_info=True)
-            ctx.status = "failed"
-            ctx.errors.append(str(e))
-            notify("failed")
+                except Exception:
+                    pass
             raise
+
+    def resume_analysis(
+        self,
+        analysis_id: str,
+        progress_callback: Optional[Callable[[AnalysisContext], None]] = None,
+    ) -> TenPageReport:
+        """Resume an interrupted analysis from its saved SQLite checkpoint."""
+        final_state = self.graph_orchestrator.resume(
+            analysis_id, progress_callback=progress_callback
+        )
+        ctx = self.graph_orchestrator._contexts[analysis_id]
+        self.active_analyses[analysis_id] = ctx
+        if final_state.get("fatal_error"):
+            raise RuntimeError("; ".join(final_state.get("errors") or ["Resumed analysis failed"]))
+        self.artifact_mgr.save_all_artifacts(ctx)
+        return ctx.ten_page_report  # type: ignore[return-value]
 
     def get_analysis(self, analysis_id: str) -> Optional[AnalysisContext]:
         """Retrieve analysis context by ID."""
