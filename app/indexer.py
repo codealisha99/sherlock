@@ -50,6 +50,10 @@ class IndexResult:
         self.chunk_count = 0
         self.definition_count = 0
         self.import_count = 0
+        self.unchanged_files = 0
+        self.reindexed_files = 0
+        self.deleted_files = 0
+        self.renamed_files = 0
         self.skipped_files: List[str] = []
         self.errors: List[str] = []
         self.started_at = datetime.now(timezone.utc).isoformat()
@@ -68,6 +72,10 @@ class IndexResult:
             "chunk_count": self.chunk_count,
             "definition_count": self.definition_count,
             "import_count": self.import_count,
+            "unchanged_files": self.unchanged_files,
+            "reindexed_files": self.reindexed_files,
+            "deleted_files": self.deleted_files,
+            "renamed_files": self.renamed_files,
             "skipped_files": self.skipped_files,
             "errors": self.errors,
             "started_at": self.started_at,
@@ -179,25 +187,32 @@ class RepositoryIndexer:
             except Exception as exc:  # pragma: no cover - defensive
                 result.status = "failed"
                 result.error = f"Failed to traverse repository: {exc}"
-                self._finalize(result, start)
-                return result
-                result.status = "failed"
-                result.error = f"Failed to traverse repository: {exc}"
-                self._finalize(result, start)
+                self._finalize(result, time.monotonic() - start)
                 return result
 
-            # Index each file
+            existing_files = {
+                f["path"]: f for f in self.store.get_files_by_repo(repo_id)
+            }
+            new_hashes: set[str] = set()
+
+            # Index each file (skipping unchanged files via content_hash)
             for rel_path in sorted(on_disk):
                 abs_path = on_disk[rel_path]
                 try:
-                    self._index_file(fs, root, rel_path, abs_path, repo_id, result)
+                    file_hash = self._index_file(
+                        fs, root, rel_path, abs_path, repo_id, result, existing_files
+                    )
+                    if file_hash and rel_path not in existing_files:
+                        new_hashes.add(file_hash)
                 except Exception as exc:  # defensive: never crash whole run on one file
                     logger.warning("Skipping %s due to error: %s", rel_path, exc)
                     result.skipped_files.append(rel_path)
                     result.errors.append(f"{rel_path}: {exc}")
 
             # Remove stale records for files that no longer exist on disk
-            self._remove_stale_files(fs, root, on_disk, repo_id, result)
+            self._remove_stale_files(
+                fs, root, on_disk, repo_id, result, existing_files, new_hashes
+            )
 
             # Consistency check
             consistency = self.store.consistency_check(repo_id)
@@ -209,18 +224,19 @@ class RepositoryIndexer:
                 )
 
             result.status = "complete" if not result.errors else "complete_with_warnings"
-            self._finalize(result, start)
+            self._finalize(result, time.monotonic() - start)
             self.store.log_action(
                 repo_id,
                 "index_complete",
-                f"files={result.file_count} chunks={result.chunk_count} "
-                f"defs={result.definition_count} imports={result.import_count}",
+                f"files={result.file_count} unchanged={result.unchanged_files} "
+                f"reindexed={result.reindexed_files} deleted={result.deleted_files} "
+                f"chunks={result.chunk_count} defs={result.definition_count} imports={result.import_count}",
             )
             return result
         except Exception as exc:  # pragma: no cover - defensive
             result.status = "failed"
             result.error = str(exc)
-            self._finalize(result, time.monotonic() - (time.monotonic() - start) if 'start' in locals() else None)
+            self._finalize(result, (time.monotonic() - start) if 'start' in locals() else None)
             raise
         finally:
             self.store.close()
@@ -306,15 +322,35 @@ class RepositoryIndexer:
             if repo is None:
                 raise ValueError(f"Repository not found: {repo_id}")
 
-            chunks = self.store.connect().execute(
-                """
-                SELECT c.id, c.content FROM chunks c
-                WHERE c.repo_id = ?
-                ORDER BY c.id
-                """,
+            total_chunks_row = self.store.connect().execute(
+                "SELECT COUNT(*) AS c FROM chunks WHERE repo_id = ?",
                 (repo_id,),
-            ).fetchall()
+            ).fetchone()
+            total_chunks = int(total_chunks_row["c"]) if total_chunks_row else 0
 
+            from app.storage import _SQLITE_VEC_AVAILABLE
+
+            if _SQLITE_VEC_AVAILABLE:
+                chunks = self.store.connect().execute(
+                    """
+                    SELECT c.id, c.content FROM chunks c
+                    LEFT JOIN chunk_embeddings e ON e.rowid = c.id
+                    WHERE c.repo_id = ? AND e.rowid IS NULL
+                    ORDER BY c.id
+                    """,
+                    (repo_id,),
+                ).fetchall()
+            else:
+                chunks = self.store.connect().execute(
+                    """
+                    SELECT c.id, c.content FROM chunks c
+                    WHERE c.repo_id = ?
+                    ORDER BY c.id
+                    """,
+                    (repo_id,),
+                ).fetchall()
+
+            reused_count = max(0, total_chunks - len(chunks))
             chunk_ids = [r["id"] for r in chunks]
             contents = [r["content"] for r in chunks]
 
@@ -324,7 +360,7 @@ class RepositoryIndexer:
             start = time.monotonic()
 
             if contents:
-                # Batch-embed all chunks at once for efficiency.
+                # Batch-embed only unembedded chunks for efficiency.
                 vectors = client.embed_texts(contents)
                 for chunk_id, vector in zip(chunk_ids, vectors):
                     try:
@@ -339,12 +375,13 @@ class RepositoryIndexer:
             self.store.log_action(
                 repo_id,
                 "embed_chunks",
-                f"chunks={len(chunks)} embedded={embedded_count} skipped={skipped_count}",
+                f"chunks={total_chunks} embedded={embedded_count} reused={reused_count} skipped={skipped_count}",
             )
             return {
                 "repo_id": repo_id,
-                "chunk_count": len(chunks),
+                "chunk_count": total_chunks,
                 "embedded_count": embedded_count,
+                "reused_count": reused_count,
                 "skipped_count": skipped_count,
                 "errors": errors,
                 "duration_seconds": round(duration, 3),
@@ -510,7 +547,8 @@ class RepositoryIndexer:
         abs_path: Path,
         repo_id: str,
         result: IndexResult,
-    ) -> None:
+        existing_files: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Optional[str]:
         resolved = fs.resolve_path(abs_path)
 
         # Re-check boundary after resolve (defense in depth)
@@ -519,10 +557,10 @@ class RepositoryIndexer:
         except ValueError:
             result.skipped_files.append(rel_path)
             result.errors.append(f"{rel_path}: path escapes repository root")
-            return
+            return None
 
         if not resolved.is_file():
-            return
+            return None
 
         # Binary / secret / size guards
         is_binary = fs.is_binary(resolved)
@@ -532,23 +570,23 @@ class RepositoryIndexer:
         except OSError:
             result.skipped_files.append(rel_path)
             result.errors.append(f"{rel_path}: cannot stat file")
-            return
+            return None
 
         if is_binary:
             result.skipped_files.append(rel_path)
-            return
+            return None
         if is_secret:
             result.skipped_files.append(rel_path)
-            return
+            return None
         if size_bytes > self.cfg.max_file_size_bytes:
             result.skipped_files.append(rel_path)
-            return
+            return None
 
         content, truncated = fs.read_file(resolved)
         if truncated:
             result.skipped_files.append(rel_path)
             result.errors.append(f"{rel_path}: exceeds read limit ({size_bytes} bytes)")
-            return
+            return None
 
         lines = content.splitlines()
         line_count = len(lines)
@@ -557,101 +595,120 @@ class RepositoryIndexer:
         content_hash = _content_hash(content)
         file_id = f"{repo_id}:{rel_path}"
 
-        # Idempotent: remove existing chunks/FTS first, then the file row.
-        # Chunks must go before the file row so the FTS external-content table
-        # is cleaned up (file deletion cascades to chunks but not to FTS).
-        self.store.delete_chunks_for_file(file_id)
-        self.store.delete_file(file_id)
+        # Incremental skip: if file content_hash is unchanged, preserve existing chunks/embeddings/AST.
+        prev = (existing_files or {}).get(rel_path)
+        if prev is not None and prev.get("content_hash") == content_hash:
+            conn = self.store.connect()
+            c_row = conn.execute("SELECT COUNT(*) AS c FROM chunks WHERE file_id = ?", (file_id,)).fetchone()
+            d_row = conn.execute("SELECT COUNT(*) AS c FROM definitions WHERE file_id = ?", (file_id,)).fetchone()
+            i_row = conn.execute("SELECT COUNT(*) AS c FROM imports WHERE file_id = ?", (file_id,)).fetchone()
+            result.file_count += 1
+            result.total_lines += line_count
+            result.chunk_count += int(c_row["c"]) if c_row else 0
+            result.definition_count += int(d_row["c"]) if d_row else 0
+            result.import_count += int(i_row["c"]) if i_row else 0
+            result.unchanged_files += 1
+            return content_hash
 
-        self.store.upsert_file(
-            repo_id=repo_id,
-            file_id=file_id,
-            path=rel_path,
-            language=language,
-            size_bytes=size_bytes,
-            line_count=line_count,
-            is_binary=is_binary,
-            is_secret=is_secret,
-            mtime=mtime,
-            content_hash=content_hash,
-        )
+        # Per-file update: on any mid-file error, clean up partial file rows so no orphan state persists.
+        try:
+            # Idempotent: remove existing chunks/FTS first, then the file row.
+            self.store.delete_chunks_for_file(file_id)
+            self.store.delete_file(file_id)
 
-        # Chunk the file for FTS search (one chunk per logical block)
-        chunk_id = 0
-        for start, end, block in _chunk_lines(lines):
-            self.store.add_chunk(
+            self.store.upsert_file(
                 repo_id=repo_id,
                 file_id=file_id,
-                content=block,
-                start_line=start,
-                end_line=end,
-                chunk_type="code",
+                path=rel_path,
+                language=language,
+                size_bytes=size_bytes,
+                line_count=line_count,
+                is_binary=is_binary,
+                is_secret=is_secret,
+                mtime=mtime,
+                content_hash=content_hash,
             )
-            chunk_id += 1
 
-        # AST parsing for Python
-        definitions: List[Tuple[str, str, int, Optional[str]]] = []
-        imports: List[Tuple[str, int, str]] = []
-        call_refs: List[Tuple[str, int, Optional[int], str, Optional[str]]] = []
-        tree: Optional[ast.AST] = None
-        if resolved.suffix.lower() == ".py":
+            # Chunk the file for FTS search (one chunk per logical block)
+            chunk_id = 0
+            for start, end, block in _chunk_lines(lines):
+                self.store.add_chunk(
+                    repo_id=repo_id,
+                    file_id=file_id,
+                    content=block,
+                    start_line=start,
+                    end_line=end,
+                    chunk_type="code",
+                )
+                chunk_id += 1
+
+            # AST parsing for Python
+            definitions: List[Tuple[str, str, int, Optional[str]]] = []
+            imports: List[Tuple[str, int, str]] = []
+            call_refs: List[Tuple[str, int, Optional[int], str, Optional[str]]] = []
+            if resolved.suffix.lower() == ".py":
+                try:
+                    tree = ast.parse(content)
+                    definitions, imports = self._extract_python_symbols(tree, rel_path)
+                    call_refs = self._extract_call_references(tree, rel_path)
+                except SyntaxError:
+                    logger.debug("Syntax error in %s; skipping AST extraction", rel_path)
+
+            for name, kind, line, signature in definitions:
+                self.store.add_definition(repo_id, file_id, name, kind, line, signature)
+                self.store.add_symbol_reference(
+                    repo_id=repo_id,
+                    file_id=file_id,
+                    symbol_name=name,
+                    symbol_kind=kind,
+                    line=line,
+                    resolution_status="resolved",
+                    resolved_to_file_id=file_id,
+                    resolved_to_line=line,
+                    evidence_type="ast_definition",
+                    evidence_detail=signature or "",
+                )
+                self.definition_count_increment(result)
+
+            for module, line, kind in imports:
+                self.store.add_import(repo_id, file_id, module, line, kind)
+                self.store.add_symbol_reference(
+                    repo_id=repo_id,
+                    file_id=file_id,
+                    symbol_name=module,
+                    symbol_kind=kind,
+                    line=line,
+                    resolution_status="unresolved",
+                    evidence_type="ast_import",
+                    evidence_detail=f"import {module}",
+                )
+                self.import_count_increment(result)
+
+            for callee_name, line, column, evidence_type, evidence_detail in call_refs:
+                self.store.add_symbol_reference(
+                    repo_id=repo_id,
+                    file_id=file_id,
+                    symbol_name=callee_name,
+                    symbol_kind="call",
+                    line=line,
+                    column=column,
+                    resolution_status="unresolved",
+                    evidence_type=evidence_type,
+                    evidence_detail=evidence_detail,
+                )
+        except Exception:
             try:
-                tree = ast.parse(content)
-                definitions, imports = self._extract_python_symbols(tree, rel_path)
-                call_refs = self._extract_call_references(tree, rel_path)
-            except SyntaxError:
-                # Malformed Python: still indexed as text, but no defs/imports/calls
-                logger.debug("Syntax error in %s; skipping AST extraction", rel_path)
-
-        for name, kind, line, signature in definitions:
-            self.store.add_definition(repo_id, file_id, name, kind, line, signature)
-            self.store.add_symbol_reference(
-                repo_id=repo_id,
-                file_id=file_id,
-                symbol_name=name,
-                symbol_kind=kind,
-                line=line,
-                resolution_status="resolved",
-                resolved_to_file_id=file_id,
-                resolved_to_line=line,
-                evidence_type="ast_definition",
-                evidence_detail=signature or "",
-            )
-            self.definition_count_increment(result)
-
-        for module, line, kind in imports:
-            self.store.add_import(repo_id, file_id, module, line, kind)
-            self.store.add_symbol_reference(
-                repo_id=repo_id,
-                file_id=file_id,
-                symbol_name=module,
-                symbol_kind=kind,
-                line=line,
-                resolution_status="unresolved",
-                evidence_type="ast_import",
-                evidence_detail=f"import {module}",
-            )
-            self.import_count_increment(result)
-
-        # Call references: mark as unresolved/ambiguous/dynamic since static
-        # analysis cannot determine which definition a call resolves to
-        # without whole-program analysis.
-        for callee_name, line, column, evidence_type, evidence_detail in call_refs:
-            self.store.add_symbol_reference(
-                repo_id=repo_id,
-                file_id=file_id,
-                symbol_name=callee_name,
-                symbol_kind="call",
-                line=line,
-                column=column,
-                resolution_status="unresolved",
-                evidence_type=evidence_type,
-                evidence_detail=evidence_detail,
-            )
+                self.store.delete_chunks_for_file(file_id)
+                self.store.delete_file(file_id)
+            except Exception:
+                pass
+            raise
 
         result.file_count += 1
         result.total_lines += line_count
         result.chunk_count += chunk_id
+        result.reindexed_files += 1
+        return content_hash
 
     def definition_count_increment(self, result: IndexResult) -> None:
         result.definition_count += 1
@@ -749,19 +806,22 @@ class RepositoryIndexer:
         on_disk: Dict[str, Path],
         repo_id: str,
         result: IndexResult,
+        existing_files: Optional[Dict[str, Dict[str, Any]]] = None,
+        new_hashes: Optional[set[str]] = None,
     ) -> None:
-        """Delete index records for files that no longer exist on disk."""
-        self.store.connect()
-        try:
-            indexed_files = self.store.get_files_by_repo(repo_id)
-            indexed_paths = {f["path"] for f in indexed_files}
-            stale = indexed_paths - set(on_disk.keys())
-            for rel_path in sorted(stale):
-                file_id = f"{repo_id}:{rel_path}"
-                self.store.delete_chunks_for_file(file_id)
-                self.store.delete_file(file_id)
-        finally:
-            self.store.close()
+        """Delete index records for files that no longer exist on disk (including renamed old paths)."""
+        indexed_map = existing_files or {
+            f["path"]: f for f in self.store.get_files_by_repo(repo_id)
+        }
+        stale = set(indexed_map.keys()) - set(on_disk.keys())
+        for rel_path in sorted(stale):
+            old_hash = indexed_map[rel_path].get("content_hash")
+            if new_hashes and old_hash in new_hashes:
+                result.renamed_files += 1
+            file_id = f"{repo_id}:{rel_path}"
+            self.store.delete_chunks_for_file(file_id)
+            self.store.delete_file(file_id)
+            result.deleted_files += 1
 
     # ------------------------------------------------------------------ #
     # Finalization

@@ -65,11 +65,12 @@ class TestIndexerEmbeddingIntegration(unittest.TestCase):
         self.assertGreater(result["duration_seconds"], 0)
 
     def test_embed_chunks_idempotent(self):
-        """Running embed_chunks twice produces the same embedded count."""
+        """Running embed_chunks twice skips already-embedded chunks on the second call."""
         result1 = self.idx.embed_chunks(self.repo_id)
         result2 = self.idx.embed_chunks(self.repo_id)
-        self.assertEqual(result1["embedded_count"], result2["embedded_count"])
         self.assertEqual(result1["chunk_count"], result2["chunk_count"])
+        self.assertEqual(result2["embedded_count"], 0)
+        self.assertEqual(result2["reused_count"], result1["embedded_count"])
 
     def test_embed_chunks_nonexistent_repo(self):
         """embed_chunks raises ValueError for nonexistent repo."""
