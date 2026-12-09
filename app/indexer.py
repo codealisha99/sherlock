@@ -24,6 +24,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.llm.embedding_client import EmbeddingClient
 from app.storage import IndexStore
+from app.symbol_intel import (
+    extract_file_intelligence,
+    resolve_repository_relationships,
+)
 from app.tools.filesys import SafeFilesystem
 from config import config, SherlockConfig
 
@@ -210,9 +214,17 @@ class RepositoryIndexer:
                     result.errors.append(f"{rel_path}: {exc}")
 
             # Remove stale records for files that no longer exist on disk
+            prev_deleted = result.deleted_files
             self._remove_stale_files(
                 fs, root, on_disk, repo_id, result, existing_files, new_hashes
             )
+
+            # Pass 2: cross-file import & relationship resolution when any file changed/deleted
+            if result.reindexed_files > 0 or result.deleted_files > prev_deleted:
+                if result.deleted_files > prev_deleted:
+                    deleted_ids = [f["id"] for p, f in existing_files.items() if p not in on_disk]
+                    self.store.reset_cross_file_resolutions(repo_id, deleted_ids)
+                resolve_repository_relationships(self.store, repo_id)
 
             # Consistency check
             consistency = self.store.consistency_check(repo_id)
@@ -220,7 +232,9 @@ class RepositoryIndexer:
                 result.errors.append(
                     f"Index consistency warnings: orphan_chunks={consistency['orphan_chunks']}, "
                     f"orphan_definitions={consistency['orphan_definitions']}, "
-                    f"orphan_imports={consistency['orphan_imports']}"
+                    f"orphan_imports={consistency['orphan_imports']}, "
+                    f"orphan_symbols={consistency.get('orphan_symbols', 0)}, "
+                    f"orphan_relationships={consistency.get('orphan_relationships', 0)}"
                 )
 
             result.status = "complete" if not result.errors else "complete_with_warnings"
@@ -612,7 +626,8 @@ class RepositoryIndexer:
 
         # Per-file update: on any mid-file error, clean up partial file rows so no orphan state persists.
         try:
-            # Idempotent: remove existing chunks/FTS first, then the file row.
+            # Idempotent: reset incoming cross-file resolutions, remove chunks/FTS, then file row.
+            self.store.reset_cross_file_resolutions(repo_id, [file_id])
             self.store.delete_chunks_for_file(file_id)
             self.store.delete_file(file_id)
 
@@ -646,11 +661,13 @@ class RepositoryIndexer:
             definitions: List[Tuple[str, str, int, Optional[str]]] = []
             imports: List[Tuple[str, int, str]] = []
             call_refs: List[Tuple[str, int, Optional[int], str, Optional[str]]] = []
+            intel = None
             if resolved.suffix.lower() == ".py":
                 try:
                     tree = ast.parse(content)
                     definitions, imports = self._extract_python_symbols(tree, rel_path)
                     call_refs = self._extract_call_references(tree, rel_path)
+                    intel = extract_file_intelligence(content, rel_path, repo_id, file_id)
                 except SyntaxError:
                     logger.debug("Syntax error in %s; skipping AST extraction", rel_path)
 
@@ -670,19 +687,84 @@ class RepositoryIndexer:
                 )
                 self.definition_count_increment(result)
 
-            for module, line, kind in imports:
-                self.store.add_import(repo_id, file_id, module, line, kind)
-                self.store.add_symbol_reference(
-                    repo_id=repo_id,
-                    file_id=file_id,
-                    symbol_name=module,
-                    symbol_kind=kind,
-                    line=line,
-                    resolution_status="unresolved",
-                    evidence_type="ast_import",
-                    evidence_detail=f"import {module}",
-                )
-                self.import_count_increment(result)
+            if intel is not None:
+                for sym in intel.symbols:
+                    self.store.upsert_symbol(
+                        symbol_id=sym.symbol_id,
+                        repo_id=sym.repo_id,
+                        file_id=sym.file_id,
+                        name=sym.name,
+                        qualified_name=sym.qualified_name,
+                        kind=sym.kind,
+                        parent_symbol_id=sym.parent_symbol_id,
+                        owning_module=sym.owning_module,
+                        file_path=sym.file_path,
+                        start_line=sym.start_line,
+                        end_line=sym.end_line,
+                        col_offset=sym.col_offset,
+                        signature=sym.signature,
+                        decorators=sym.decorators,
+                        language=sym.language,
+                        provenance=sym.provenance,
+                    )
+                for imp in intel.imports:
+                    self.store.add_import(
+                        repo_id=imp.repo_id,
+                        file_id=imp.file_id,
+                        module=imp.module,
+                        line=imp.line,
+                        kind=imp.kind,
+                        imported_name=imp.imported_name,
+                        alias=imp.alias,
+                        is_relative=imp.is_relative,
+                        relative_level=imp.relative_level,
+                    )
+                    ref_target = (
+                        f"{imp.module}.{imp.imported_name}"
+                        if imp.imported_name and imp.module
+                        else (imp.imported_name or imp.module)
+                    )
+                    self.store.add_symbol_reference(
+                        repo_id=repo_id,
+                        file_id=file_id,
+                        symbol_name=ref_target,
+                        symbol_kind=imp.kind,
+                        line=imp.line,
+                        resolution_status="unresolved",
+                        evidence_type="ast_import",
+                        evidence_detail=f"import {ref_target}",
+                    )
+                    self.import_count_increment(result)
+                for rel in intel.relationships:
+                    self.store.add_code_relationship(
+                        repo_id=rel.repo_id,
+                        source_file_id=rel.source_file_id,
+                        source_symbol_id=rel.source_symbol_id,
+                        target_symbol_id=rel.target_symbol_id,
+                        target_name=rel.target_name,
+                        relationship_type=rel.relationship_type,
+                        source_file=rel.source_file,
+                        line=rel.line,
+                        col_offset=rel.col_offset,
+                        resolution_status=rel.resolution_status,
+                        extraction_method=rel.extraction_method,
+                        confidence=rel.confidence,
+                        is_direct=rel.is_direct,
+                    )
+            else:
+                for module, line, kind in imports:
+                    self.store.add_import(repo_id, file_id, module, line, kind)
+                    self.store.add_symbol_reference(
+                        repo_id=repo_id,
+                        file_id=file_id,
+                        symbol_name=module,
+                        symbol_kind=kind,
+                        line=line,
+                        resolution_status="unresolved",
+                        evidence_type="ast_import",
+                        evidence_detail=f"import {module}",
+                    )
+                    self.import_count_increment(result)
 
             for callee_name, line, column, evidence_type, evidence_detail in call_refs:
                 self.store.add_symbol_reference(
