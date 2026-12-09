@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sherlock RAG-0 Retrieval Evaluation Dataset Record",
+  "type": "object",
+  "required": [
+    "id",
+    "question",
+    "category",
+    "difficulty",
+    "repository_fixture",
+    "expected_evidence",
+    "expected_behavior"
+  ],
+  "properties": {
+    "id": { "type": "string", "pattern": "^RAG-[0-9]{3}$" },
+    "question": { "type": "string", "minLength": 5 },
+    "category": {
+      "type": "string",
+      "enum": [
+        "exact_identifier",
+        "semantic",
+        "symbol_class",
+        "dependency_import",
+        "execution_flow",
+        "cross_file",
+        "configuration",
+        "negative_ambiguous"
+      ]
+    },
+    "difficulty": { "type": "string", "enum": ["easy", "medium", "hard"] },
+    "repository_fixture": {
+      "type": "string",
+      "enum": ["user_management", "payment_billing", "calc", "dataproc", "utils", "webapp"]
+    },
+    "expected_evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file_path", "relevance"],
+        "properties": {
+          "file_path": { "type": "string" },
+          "symbol": { "type": ["string", "null"] },
+          "symbol_type": {
+            "type": ["string", "null"],
+            "enum": ["function", "async_function", "class", "method", "constant", "import", "module", null]
+          },
+          "start_line": { "type": ["integer", "null"], "minimum": 1 },
+          "end_line": { "type": ["integer", "null"], "minimum": 1 },
+          "relevance": { "type": "integer", "minimum": 0, "maximum": 3 }
+        }
+      }
+    },
+    "expected_behavior": { "type": "string", "enum": ["retrieve", "no_relevant_result"] },
+    "notes": { "type": "string" }
+  }
+}
