@@ -194,6 +194,7 @@ class _PythonIntelligenceVisitor(ast.NodeVisitor):
         self._scope_stack: List[ExtractedSymbol] = [mod_sym]
         self._class_stack: List[ExtractedSymbol] = []
         self._var_types_stack: List[Dict[str, str]] = [{}]
+        self._class_attr_types_stack: List[Dict[str, str]] = []
 
     def _next_symbol_id(self, qualified_name: str, kind: str) -> str:
         key = (qualified_name, kind)
@@ -285,8 +286,10 @@ class _PythonIntelligenceVisitor(ast.NodeVisitor):
         self._scope_stack.append(sym)
         self._class_stack.append(sym)
         self._var_types_stack.append({})
+        self._class_attr_types_stack.append({})
         for stmt in node.body:
             self.visit(stmt)
+        self._class_attr_types_stack.pop()
         self._var_types_stack.pop()
         self._class_stack.pop()
         self._scope_stack.pop()
@@ -434,6 +437,8 @@ class _PythonIntelligenceVisitor(ast.NodeVisitor):
         elif tname and isinstance(node.target, ast.Attribute) and isinstance(node.target.value, ast.Name):
             if node.target.value.id == "self":
                 self._var_types_stack[-1][f"self.{node.target.attr}"] = tname
+                if self._class_attr_types_stack:
+                    self._class_attr_types_stack[-1][f"self.{node.target.attr}"] = tname
                 self._add_rel(
                     source_symbol_id=self.current_scope.symbol_id,
                     target_name=tname,
@@ -454,6 +459,8 @@ class _PythonIntelligenceVisitor(ast.NodeVisitor):
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
                         self._var_types_stack[-1][f"self.{tgt.attr}"] = rhs_type
+                        if self._class_attr_types_stack:
+                            self._class_attr_types_stack[-1][f"self.{tgt.attr}"] = rhs_type
                         if self.current_class is not None:
                             self._add_rel(
                                 source_symbol_id=self.current_class.symbol_id,
@@ -477,6 +484,9 @@ class _PythonIntelligenceVisitor(ast.NodeVisitor):
 
     def _lookup_var_type(self, name: str) -> Optional[str]:
         for mapping in reversed(self._var_types_stack):
+            if name in mapping:
+                return mapping[name]
+        for mapping in reversed(self._class_attr_types_stack):
             if name in mapping:
                 return mapping[name]
         return None
