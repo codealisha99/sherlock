@@ -416,7 +416,10 @@ class RepositoryIndexer:
 
             query_embedding = client.embed_text(query)
             results = self.store.search_chunk_embeddings(
-                repo_id, query_embedding, limit=limit
+                repo_id,
+                query_embedding,
+                limit=limit,
+                min_similarity=float(self.cfg.vector_similarity_threshold),
             )
             return results
         finally:

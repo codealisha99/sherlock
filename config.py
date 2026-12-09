@@ -148,6 +148,10 @@ class SherlockConfig(BaseModel):
         default_factory=lambda: os.getenv("SHERLOCK_EMBEDDING_DEVICE", "cpu"),
         description="Device for sentence-transformers inference (cpu, cuda, mps).",
     )
+    vector_similarity_threshold: float = Field(
+        default_factory=lambda: float(os.getenv("SHERLOCK_VECTOR_SIMILARITY_THRESHOLD", "0.25")),
+        description="Minimum cosine similarity [0.0-1.0] required for vector search results.",
+    )
 
     # Index storage
     index_db_path: Path = Field(

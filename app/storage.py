@@ -20,6 +20,7 @@ import hashlib
 import logging
 import math
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -174,6 +175,49 @@ _SCHEMA = [
     CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at);
     """,
 ]
+
+_QUERY_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "did",
+    "for", "from", "how", "i", "in", "into", "is", "it", "its", "of", "on", "or",
+    "that", "the", "this", "to", "was", "were", "what", "when", "where", "which",
+    "who", "why", "will", "with", "all", "any", "me", "my", "we", "you", "your",
+    "find", "show", "get", "explain", "describe", "identify", "list", "trace",
+    "defined", "implemented", "implementation", "configured", "located", "used",
+    "work", "works", "call", "calls", "called", "invoke", "invokes", "invoked",
+    "import", "imports", "imported", "depend", "depends", "loaded", "load",
+    "constructor", "handle", "handles", "handled", "checked", "check",
+    "function", "functions", "method", "methods", "class", "classes", "file",
+    "files", "module", "modules", "component", "components", "code", "codebase",
+    "application", "system", "repository", "repo", "belonging", "participate",
+    "new", "incoming", "details", "information", "environment", "variables",
+})
+
+
+def _is_code_identifier(token: str) -> bool:
+    """Return True if token looks like a CamelCase, snake_case, or ALL_CAPS identifier."""
+    if "_" in token:
+        return True
+    if any(c.isupper() for c in token) and any(c.islower() for c in token):
+        return True
+    if token.isupper() and len(token) >= 3:
+        return True
+    return False
+
+
+def _extract_bm25_tokens(query: str) -> List[str]:
+    """Extract alphanumeric/underscore tokens, removing conversational stopwords when content tokens exist."""
+    raw_tokens = re.findall(r"[A-Za-z0-9_]+", query or "")
+    if not raw_tokens:
+        return []
+    seen: set[str] = set()
+    deduped: List[str] = []
+    for tok in raw_tokens:
+        low = tok.lower()
+        if low not in seen:
+            seen.add(low)
+            deduped.append(tok)
+    content = [t for t in deduped if t.lower() not in _QUERY_STOPWORDS and len(t) > 1]
+    return content if content else deduped
 
 
 class IndexStore:
@@ -455,14 +499,18 @@ class IndexStore:
         query: str,
         limit: int = 20,
     ) -> List[Dict[str, Any]]:
-        """Lexical FTS search over chunks within a repository, ranked by FTS5 bm25."""
+        """Lexical FTS5 search over chunks within a repository, ranked by bm25.
+
+        Uses stopword-filtered content tokens with AND-first matching and a
+        bounded OR fallback (requiring >=2 matching tokens when >=2 content
+        tokens exist) to prevent stopword false positives on negative queries.
+        """
         conn = self.connect()
-        # FTS5 query: prefix terms for partial matching, AND across terms
-        fts_query = " OR ".join(f'"{term}*"' for term in query.split() if term)
-        if not fts_query:
+        tokens = _extract_bm25_tokens(query)
+        if not tokens:
             return []
-        rows = conn.execute(
-            """
+
+        sql = """
             SELECT c.id, c.file_id, c.content, c.start_line, c.end_line,
                    c.chunk_type, f.path AS file_path,
                    bm25(chunk_fts) AS rank
@@ -472,10 +520,55 @@ class IndexStore:
             WHERE chunk_fts MATCH ? AND c.repo_id = ?
             ORDER BY rank
             LIMIT ?
-            """,
-            (fts_query, repo_id, limit),
+        """
+
+        # 1. Try AND across all content tokens for high precision.
+        and_query = " AND ".join(f'"{t}*"' for t in tokens)
+        rows = conn.execute(sql, (and_query, repo_id, limit)).fetchall()
+        if rows or len(tokens) == 1:
+            return [dict(r) for r in rows]
+
+        # 2. If query contains explicit code identifiers (snake_case, CamelCase, ALL_CAPS),
+        #    match on those identifiers directly (high signal, zero stopword noise).
+        code_ids = [t for t in tokens if _is_code_identifier(t)]
+        if code_ids:
+            id_query = " OR ".join(f'"{t}*"' for t in code_ids)
+            id_rows = conn.execute(sql, (id_query, repo_id, limit)).fetchall()
+            if id_rows:
+                return [dict(r) for r in id_rows]
+            # If the user asked about a specific code identifier that doesn't exist,
+            # do not fall back to matching generic prose words.
+            return []
+
+        # 3. OR fallback for multi-word natural-language queries:
+        #    Accept chunks with >= 2 distinct token hits, OR >= 1 hit if that
+        #    token matches an indexed symbol definition name in this repo.
+        or_query = " OR ".join(f'"{t}*"' for t in tokens)
+        candidates = conn.execute(sql, (or_query, repo_id, max(limit * 3, 30))).fetchall()
+        def_rows = conn.execute(
+            "SELECT DISTINCT LOWER(name) AS n FROM definitions WHERE repo_id = ?",
+            (repo_id,),
         ).fetchall()
-        return [dict(r) for r in rows]
+        defined_names = set()
+        for dr in def_rows:
+            full = dr["n"]
+            defined_names.add(full)
+            if "." in full:
+                defined_names.add(full.rsplit(".", 1)[-1])
+        defined_tokens = {t.lower() for t in tokens if t.lower() in defined_names}
+
+        min_hits = min(2, len(tokens))
+        filtered: List[Dict[str, Any]] = []
+        lower_tokens = [t.lower() for t in tokens]
+        for r in candidates:
+            text_low = (r["content"] or "").lower()
+            hits = sum(1 for t in lower_tokens if t in text_low)
+            has_defined_hit = any(dt in text_low for dt in defined_tokens)
+            if hits >= min_hits or has_defined_hit:
+                filtered.append(dict(r))
+                if len(filtered) >= limit:
+                    break
+        return filtered
 
     # ------------------------------------------------------------------ #
     # Vector storage (sqlite-vec)
@@ -603,6 +696,7 @@ class IndexStore:
         repo_id: str,
         query_embedding: List[float],
         limit: int = 20,
+        min_similarity: float = 0.0,
     ) -> List[Dict[str, Any]]:
         """Nearest-neighbor search over chunk embeddings using cosine similarity.
 
@@ -631,11 +725,14 @@ class IndexStore:
             """,
             (sqlite_vec.serialize_float32(normalized), limit, repo_id),
         ).fetchall()
+        threshold = float(min_similarity)
         results: List[Dict[str, Any]] = []
         for r in rows:
             distance = float(r["distance"])
             # For unit vectors: cosine_similarity = 1 - distance^2 / 2
             similarity = max(0.0, min(1.0, 1.0 - (distance * distance) / 2.0))
+            if similarity < threshold:
+                continue
             results.append(
                 {
                     "id": r["id"],
@@ -743,7 +840,10 @@ class IndexStore:
         semantic_results: List[Dict[str, Any]] = []
         if query_embedding is not None and _SQLITE_VEC_AVAILABLE:
             semantic_results = self.search_chunk_embeddings(
-                repo_id, query_embedding, limit=semantic_limit
+                repo_id,
+                query_embedding,
+                limit=semantic_limit,
+                min_similarity=float(self.cfg.vector_similarity_threshold),
             )
             for pos, r in enumerate(semantic_results, start=1):
                 r["semantic_rank"] = pos
