@@ -106,7 +106,52 @@ _SCHEMA = [
         file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
         module TEXT NOT NULL,
         line INTEGER NOT NULL,
-        kind TEXT NOT NULL DEFAULT 'import'
+        kind TEXT NOT NULL DEFAULT 'import',
+        imported_name TEXT,
+        alias TEXT,
+        is_relative INTEGER NOT NULL DEFAULT 0,
+        relative_level INTEGER NOT NULL DEFAULT 0,
+        resolved_file_id TEXT,
+        resolution_status TEXT NOT NULL DEFAULT 'unresolved'
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS symbols (
+        symbol_id TEXT PRIMARY KEY,
+        repo_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+        file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        qualified_name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        parent_symbol_id TEXT,
+        owning_module TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        start_line INTEGER NOT NULL,
+        end_line INTEGER NOT NULL,
+        col_offset INTEGER NOT NULL DEFAULT 0,
+        signature TEXT NOT NULL DEFAULT '',
+        decorators TEXT NOT NULL DEFAULT '[]',
+        language TEXT NOT NULL DEFAULT 'python',
+        provenance TEXT NOT NULL DEFAULT 'python_ast'
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS code_relationships (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+        source_file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        source_symbol_id TEXT NOT NULL REFERENCES symbols(symbol_id) ON DELETE CASCADE,
+        target_symbol_id TEXT REFERENCES symbols(symbol_id) ON DELETE SET NULL,
+        target_name TEXT NOT NULL,
+        relationship_type TEXT NOT NULL,
+        source_file TEXT NOT NULL,
+        line INTEGER NOT NULL,
+        col_offset INTEGER NOT NULL DEFAULT 0,
+        resolution_status TEXT NOT NULL DEFAULT 'unresolved',
+        extraction_method TEXT NOT NULL DEFAULT 'python_ast',
+        confidence REAL NOT NULL DEFAULT 1.0,
+        is_direct INTEGER NOT NULL DEFAULT 1,
+        UNIQUE(repo_id, source_symbol_id, target_name, relationship_type, line, col_offset)
     )
     """,
     """
@@ -147,6 +192,16 @@ _SCHEMA = [
     CREATE INDEX IF NOT EXISTS idx_symbol_references_repo ON symbol_references(repo_id);
     CREATE INDEX IF NOT EXISTS idx_symbol_references_symbol ON symbol_references(symbol_name);
     CREATE INDEX IF NOT EXISTS idx_symbol_references_file ON symbol_references(file_id);
+    CREATE INDEX IF NOT EXISTS idx_symbols_repo ON symbols(repo_id);
+    CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
+    CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(repo_id, name);
+    CREATE INDEX IF NOT EXISTS idx_symbols_qname ON symbols(repo_id, qualified_name);
+    CREATE INDEX IF NOT EXISTS idx_symbols_parent ON symbols(parent_symbol_id);
+    CREATE INDEX IF NOT EXISTS idx_rel_repo ON code_relationships(repo_id);
+    CREATE INDEX IF NOT EXISTS idx_rel_source_file ON code_relationships(source_file_id);
+    CREATE INDEX IF NOT EXISTS idx_rel_source_sym ON code_relationships(source_symbol_id, relationship_type);
+    CREATE INDEX IF NOT EXISTS idx_rel_target_sym ON code_relationships(target_symbol_id, relationship_type);
+    CREATE INDEX IF NOT EXISTS idx_rel_type ON code_relationships(repo_id, relationship_type);
     """
     """
     CREATE TABLE IF NOT EXISTS chat_sessions (
@@ -244,8 +299,27 @@ class IndexStore:
         conn = self.connect()
         for statement in _SCHEMA:
             conn.executescript(statement)
+        self._ensure_column(conn, "imports", "imported_name", "TEXT")
+        self._ensure_column(conn, "imports", "alias", "TEXT")
+        self._ensure_column(conn, "imports", "is_relative", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column(conn, "imports", "relative_level", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column(conn, "imports", "resolved_file_id", "TEXT")
+        self._ensure_column(
+            conn, "imports", "resolution_status", "TEXT NOT NULL DEFAULT 'unresolved'"
+        )
         conn.commit()
         logger.info("Index schema initialized at %s", self.db_path)
+
+    @staticmethod
+    def _ensure_column(
+        conn: sqlite3.Connection, table: str, column: str, col_def: str
+    ) -> None:
+        cols = {
+            row["name"]
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
     def _init_vec_schema(self) -> None:
         """Create the sqlite-vec virtual table for chunk embeddings.
@@ -925,14 +999,36 @@ class IndexStore:
         module: str,
         line: int,
         kind: str = "import",
+        imported_name: Optional[str] = None,
+        alias: Optional[str] = None,
+        is_relative: int = 0,
+        relative_level: int = 0,
+        resolved_file_id: Optional[str] = None,
+        resolution_status: str = "unresolved",
     ) -> None:
         conn = self.connect()
         conn.execute(
             """
-            INSERT INTO imports (repo_id, file_id, module, line, kind)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO imports (
+                repo_id, file_id, module, line, kind,
+                imported_name, alias, is_relative, relative_level,
+                resolved_file_id, resolution_status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (repo_id, file_id, module, line, kind),
+            (
+                repo_id,
+                file_id,
+                module,
+                line,
+                kind,
+                imported_name,
+                alias,
+                is_relative,
+                relative_level,
+                resolved_file_id,
+                resolution_status,
+            ),
         )
         conn.commit()
 
@@ -1121,6 +1217,413 @@ class IndexStore:
         conn.commit()
 
     # ------------------------------------------------------------------ #
+    # Canonical symbols & code_relationships (RAG-1B)
+    # ------------------------------------------------------------------ #
+    def upsert_symbol(
+        self,
+        symbol_id: str,
+        repo_id: str,
+        file_id: str,
+        name: str,
+        qualified_name: str,
+        kind: str,
+        parent_symbol_id: Optional[str],
+        owning_module: str,
+        file_path: str,
+        start_line: int,
+        end_line: int,
+        col_offset: int = 0,
+        signature: str = "",
+        decorators: str = "[]",
+        language: str = "python",
+        provenance: str = "python_ast",
+    ) -> None:
+        conn = self.connect()
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO symbols (
+                symbol_id, repo_id, file_id, name, qualified_name, kind,
+                parent_symbol_id, owning_module, file_path, start_line, end_line,
+                col_offset, signature, decorators, language, provenance
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                symbol_id,
+                repo_id,
+                file_id,
+                name,
+                qualified_name,
+                kind,
+                parent_symbol_id,
+                owning_module,
+                file_path,
+                start_line,
+                end_line,
+                col_offset,
+                signature,
+                decorators,
+                language,
+                provenance,
+            ),
+        )
+        conn.commit()
+
+    def get_symbol_by_id(self, symbol_id: str) -> Optional[Dict[str, Any]]:
+        conn = self.connect()
+        row = conn.execute(
+            "SELECT * FROM symbols WHERE symbol_id = ?", (symbol_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def find_symbols(
+        self,
+        repo_id: str,
+        name: Optional[str] = None,
+        qualified_name: Optional[str] = None,
+        kind: Optional[str] = None,
+        file_path: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        conn = self.connect()
+        clauses = ["repo_id = ?"]
+        params: List[Any] = [repo_id]
+        if name is not None:
+            clauses.append("name = ?")
+            params.append(name)
+        if qualified_name is not None:
+            clauses.append("qualified_name = ?")
+            params.append(qualified_name)
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if file_path is not None:
+            clauses.append("file_path = ?")
+            params.append(file_path)
+        params.append(limit)
+        sql = f"SELECT * FROM symbols WHERE {' AND '.join(clauses)} ORDER BY file_path, start_line LIMIT ?"
+        rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_symbols_by_file(self, file_id: str) -> List[Dict[str, Any]]:
+        conn = self.connect()
+        rows = conn.execute(
+            "SELECT * FROM symbols WHERE file_id = ? ORDER BY start_line, col_offset",
+            (file_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_symbols_by_repo(self, repo_id: str) -> List[Dict[str, Any]]:
+        conn = self.connect()
+        rows = conn.execute(
+            "SELECT * FROM symbols WHERE repo_id = ? ORDER BY file_path, start_line",
+            (repo_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_symbols_for_file(self, file_id: str) -> None:
+        conn = self.connect()
+        conn.execute("DELETE FROM symbols WHERE file_id = ?", (file_id,))
+        conn.commit()
+
+    def add_code_relationship(
+        self,
+        repo_id: str,
+        source_file_id: str,
+        source_symbol_id: str,
+        target_symbol_id: Optional[str],
+        target_name: str,
+        relationship_type: str,
+        source_file: str,
+        line: int,
+        col_offset: int = 0,
+        resolution_status: str = "unresolved",
+        extraction_method: str = "python_ast",
+        confidence: float = 1.0,
+        is_direct: int = 1,
+    ) -> int:
+        conn = self.connect()
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO code_relationships (
+                repo_id, source_file_id, source_symbol_id, target_symbol_id,
+                target_name, relationship_type, source_file, line, col_offset,
+                resolution_status, extraction_method, confidence, is_direct
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                repo_id,
+                source_file_id,
+                source_symbol_id,
+                target_symbol_id,
+                target_name,
+                relationship_type,
+                source_file,
+                line,
+                col_offset,
+                resolution_status,
+                extraction_method,
+                confidence,
+                is_direct,
+            ),
+        )
+        conn.commit()
+        return cur.lastrowid or 0
+
+    def update_relationship_resolution(
+        self,
+        rel_id: int,
+        target_symbol_id: Optional[str],
+        resolution_status: str,
+        confidence: float,
+        extraction_method: Optional[str] = None,
+    ) -> None:
+        conn = self.connect()
+        if extraction_method is not None:
+            conn.execute(
+                """
+                UPDATE code_relationships
+                SET target_symbol_id = ?, resolution_status = ?, confidence = ?, extraction_method = ?
+                WHERE id = ?
+                """,
+                (target_symbol_id, resolution_status, confidence, extraction_method, rel_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE code_relationships
+                SET target_symbol_id = ?, resolution_status = ?, confidence = ?
+                WHERE id = ?
+                """,
+                (target_symbol_id, resolution_status, confidence, rel_id),
+            )
+        conn.commit()
+
+    def get_relationships_by_repo(
+        self,
+        repo_id: str,
+        relationship_type: Optional[str] = None,
+        resolution_status: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        conn = self.connect()
+        clauses = ["repo_id = ?"]
+        params: List[Any] = [repo_id]
+        if relationship_type is not None:
+            clauses.append("relationship_type = ?")
+            params.append(relationship_type)
+        if resolution_status is not None:
+            clauses.append("resolution_status = ?")
+            params.append(resolution_status)
+        sql = f"SELECT * FROM code_relationships WHERE {' AND '.join(clauses)} ORDER BY source_file, line, col_offset"
+        rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_relationships_for_file(self, file_id: str) -> None:
+        conn = self.connect()
+        conn.execute(
+            "DELETE FROM code_relationships WHERE source_file_id = ?", (file_id,)
+        )
+        conn.commit()
+
+    def update_import_resolution(
+        self,
+        import_id: int,
+        resolved_file_id: Optional[str],
+        resolution_status: str,
+    ) -> None:
+        conn = self.connect()
+        conn.execute(
+            "UPDATE imports SET resolved_file_id = ?, resolution_status = ? WHERE id = ?",
+            (resolved_file_id, resolution_status, import_id),
+        )
+        conn.commit()
+
+    def reset_cross_file_resolutions(self, repo_id: str, file_ids: List[str]) -> None:
+        """Reset relationships/imports whose resolved target belonged to modified/deleted files."""
+        if not file_ids:
+            return
+        conn = self.connect()
+        placeholders = ",".join("?" for _ in file_ids)
+        conn.execute(
+            f"""
+            UPDATE code_relationships
+            SET target_symbol_id = NULL, resolution_status = 'unresolved'
+            WHERE repo_id = ?
+              AND target_symbol_id IN (
+                  SELECT symbol_id FROM symbols WHERE repo_id = ? AND file_id IN ({placeholders})
+              )
+            """,
+            [repo_id, repo_id, *file_ids],
+        )
+        conn.execute(
+            f"""
+            UPDATE imports
+            SET resolved_file_id = NULL, resolution_status = 'unresolved'
+            WHERE repo_id = ? AND resolved_file_id IN ({placeholders})
+            """,
+            [repo_id, *file_ids],
+        )
+        conn.commit()
+
+    # ------------------------------------------------------------------ #
+    # Indexed SQLite graph traversal queries (RAG-1B Phase 5)
+    # ------------------------------------------------------------------ #
+    def get_parent_symbol(self, symbol_id: str) -> Optional[Dict[str, Any]]:
+        conn = self.connect()
+        row = conn.execute(
+            """
+            SELECT p.*
+            FROM symbols s
+            JOIN symbols p ON p.symbol_id = s.parent_symbol_id
+            WHERE s.symbol_id = ?
+            """,
+            (symbol_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_class_methods(
+        self, repo_id: str, class_symbol_id: str
+    ) -> List[Dict[str, Any]]:
+        conn = self.connect()
+        rows = conn.execute(
+            """
+            SELECT * FROM symbols
+            WHERE repo_id = ? AND parent_symbol_id = ? AND kind IN ('method', 'async_method', 'function', 'async_function')
+            ORDER BY start_line, col_offset
+            """,
+            (repo_id, class_symbol_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_incoming_callers(
+        self, repo_id: str, target_symbol_id: str
+    ) -> List[Dict[str, Any]]:
+        conn = self.connect()
+        rows = conn.execute(
+            """
+            SELECT r.*, s.name AS source_name, s.qualified_name AS source_qualified_name,
+                   s.kind AS source_kind, s.file_path AS source_file_path,
+                   s.start_line AS source_start_line
+            FROM code_relationships r
+            JOIN symbols s ON s.symbol_id = r.source_symbol_id
+            WHERE r.repo_id = ? AND r.target_symbol_id = ? AND r.relationship_type = 'CALLS'
+            ORDER BY r.source_file, r.line
+            """,
+            (repo_id, target_symbol_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_outgoing_calls(
+        self, repo_id: str, source_symbol_id: str
+    ) -> List[Dict[str, Any]]:
+        conn = self.connect()
+        rows = conn.execute(
+            """
+            SELECT r.*, t.name AS target_symbol_name, t.qualified_name AS target_qualified_name,
+                   t.kind AS target_kind, t.file_path AS target_file_path,
+                   t.start_line AS target_start_line
+            FROM code_relationships r
+            LEFT JOIN symbols t ON t.symbol_id = r.target_symbol_id
+            WHERE r.repo_id = ? AND r.source_symbol_id = ? AND r.relationship_type = 'CALLS'
+            ORDER BY r.line, r.col_offset
+            """,
+            (repo_id, source_symbol_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_importers_of_symbol(
+        self, repo_id: str, symbol_name: str
+    ) -> List[Dict[str, Any]]:
+        conn = self.connect()
+        rows = conn.execute(
+            """
+            SELECT i.*, f.path AS importing_file
+            FROM imports i
+            JOIN files f ON f.id = i.file_id
+            WHERE i.repo_id = ?
+              AND (i.imported_name = ? OR i.module = ? OR i.module LIKE ?)
+            ORDER BY f.path, i.line
+            """,
+            (repo_id, symbol_name, symbol_name, f"%.{symbol_name}"),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_inheritance_tree(
+        self, repo_id: str, class_symbol_id: str
+    ) -> Dict[str, Any]:
+        conn = self.connect()
+        parents = conn.execute(
+            """
+            SELECT r.*, t.qualified_name AS base_qualified_name, t.file_path AS base_file_path
+            FROM code_relationships r
+            LEFT JOIN symbols t ON t.symbol_id = r.target_symbol_id
+            WHERE r.repo_id = ? AND r.source_symbol_id = ? AND r.relationship_type = 'INHERITS'
+            ORDER BY r.line
+            """,
+            (repo_id, class_symbol_id),
+        ).fetchall()
+        children = conn.execute(
+            """
+            SELECT r.*, s.qualified_name AS child_qualified_name, s.file_path AS child_file_path
+            FROM code_relationships r
+            JOIN symbols s ON s.symbol_id = r.source_symbol_id
+            WHERE r.repo_id = ? AND r.target_symbol_id = ? AND r.relationship_type = 'INHERITS'
+            ORDER BY r.source_file, r.line
+            """,
+            (repo_id, class_symbol_id),
+        ).fetchall()
+        return {
+            "symbol_id": class_symbol_id,
+            "bases": [dict(r) for r in parents],
+            "subclasses": [dict(r) for r in children],
+        }
+
+    def traverse_dependencies(
+        self,
+        repo_id: str,
+        start_symbol_id: str,
+        max_depth: int = 3,
+        relationship_types: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Bounded BFS over resolved outgoing edges in code_relationships."""
+        if max_depth <= 0:
+            return []
+        rel_types = relationship_types or ["CALLS", "INHERITS", "DEPENDS_ON", "IMPORTS"]
+        placeholders = ",".join("?" for _ in rel_types)
+        conn = self.connect()
+        visited = {start_symbol_id}
+        frontier = [start_symbol_id]
+        edges: List[Dict[str, Any]] = []
+        for depth in range(1, max_depth + 1):
+            if not frontier:
+                break
+            src_placeholders = ",".join("?" for _ in frontier)
+            rows = conn.execute(
+                f"""
+                SELECT r.*, t.qualified_name AS target_qualified_name, t.file_path AS target_file_path
+                FROM code_relationships r
+                LEFT JOIN symbols t ON t.symbol_id = r.target_symbol_id
+                WHERE r.repo_id = ?
+                  AND r.source_symbol_id IN ({src_placeholders})
+                  AND r.relationship_type IN ({placeholders})
+                ORDER BY r.source_file, r.line
+                """,
+                [repo_id, *frontier, *rel_types],
+            ).fetchall()
+            next_frontier: List[str] = []
+            for r in rows:
+                d = dict(r)
+                d["depth"] = depth
+                edges.append(d)
+                tgt = d.get("target_symbol_id")
+                if tgt and tgt not in visited:
+                    visited.add(tgt)
+                    next_frontier.append(tgt)
+            frontier = next_frontier
+        return edges
+
+    # ------------------------------------------------------------------ #
     # Index log
     # ------------------------------------------------------------------ #
     def log_action(self, repo_id: str, action: str, details: Optional[str] = None) -> None:
@@ -1175,6 +1678,22 @@ class IndexStore:
         chunk_count = conn.execute(
             "SELECT COUNT(*) AS c FROM chunks WHERE repo_id = ?", (repo_id,)
         ).fetchone()["c"]
+        orphan_symbols = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM symbols s
+            LEFT JOIN files f ON f.id = s.file_id
+            WHERE s.repo_id = ? AND f.id IS NULL
+            """,
+            (repo_id,),
+        ).fetchone()["c"]
+        orphan_relationships = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM code_relationships r
+            LEFT JOIN files f ON f.id = r.source_file_id
+            WHERE r.repo_id = ? AND f.id IS NULL
+            """,
+            (repo_id,),
+        ).fetchone()["c"]
         return {
             "repo_id": repo_id,
             "file_count": file_count,
@@ -1182,7 +1701,15 @@ class IndexStore:
             "orphan_chunks": orphan_chunks,
             "orphan_definitions": orphan_defs,
             "orphan_imports": orphan_imports,
-            "consistent": orphan_chunks == 0 and orphan_defs == 0 and orphan_imports == 0,
+            "orphan_symbols": orphan_symbols,
+            "orphan_relationships": orphan_relationships,
+            "consistent": (
+                orphan_chunks == 0
+                and orphan_defs == 0
+                and orphan_imports == 0
+                and orphan_symbols == 0
+                and orphan_relationships == 0
+            ),
         }
 
     # ------------------------------------------------------------------ #
@@ -1206,6 +1733,8 @@ class IndexStore:
             "definitions",
             "imports",
             "symbol_references",
+            "symbols",
+            "code_relationships",
             "index_log",
         ]
         table_info: Dict[str, Any] = {}
