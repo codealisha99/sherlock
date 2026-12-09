@@ -1457,6 +1457,14 @@ class IndexStore:
             [repo_id, repo_id, *file_ids],
         )
         conn.execute(
+            """
+            UPDATE code_relationships
+            SET resolution_status = 'unresolved'
+            WHERE repo_id = ? AND target_symbol_id IS NULL AND resolution_status = 'resolved'
+            """,
+            (repo_id,),
+        )
+        conn.execute(
             f"""
             UPDATE imports
             SET resolved_file_id = NULL, resolution_status = 'unresolved'
