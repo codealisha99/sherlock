@@ -1112,8 +1112,16 @@ code {
 
 .empty-sub {
   max-width: 480px;
-  margin: 0 auto 26px;
+  margin: 0 auto 18px;
   font-size: 0.95rem;
+}
+
+.empty-badges {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 24px;
 }
 
 /* Skeleton cards */
